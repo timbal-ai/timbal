@@ -932,6 +932,7 @@ class LiveSession:
         self._prompt_end: int | None = None
         self._last_run_context: RunContext | None = None
         self._session_context: contextvars.Context | None = None
+        self._keypad_ready = asyncio.Semaphore(0)
         # Voice-duration accounting across replacement sessions: snapshots are
         # per-session cumulative, so the dropped generations' totals are banked
         # in ``_usage_prior`` and the live one tracked in ``_usage_current``.
@@ -1126,6 +1127,7 @@ class LiveSession:
             if not self._closed:
                 await self._seed_call_context()
                 self._session_context = contextvars.copy_context()
+                self._keypad_ready.release()
             if not self._closed:
                 await self._emit(SessionStarted())
                 # Uplink + event drain before the opener: GPT-Live times speech
@@ -1286,11 +1288,16 @@ class LiveSession:
             else sys.maxsize
         )
         began = (self._generation, now_ms)
-        idx = bisect.bisect_right(self._transcript_starts, began)
-        self._transcript_starts.insert(idx, began)
-        self._transcript.insert(idx, TranscriptEntry(role="user", text=text))
-        self._taps += 1
-        self._start_delegation(f"keypad_{self._taps}", None, prompt=text)
+        # SIP can accept keys after prepare(), before run() seeds the caller.
+        # One permit keeps entries in order across startup. Hang-up cancels waiters.
+        async with self._keypad_ready:
+            if self._closed:
+                return False
+            idx = bisect.bisect_right(self._transcript_starts, began)
+            self._transcript_starts.insert(idx, began)
+            self._transcript.insert(idx, TranscriptEntry(role="user", text=text))
+            self._taps += 1
+            self._start_delegation(f"keypad_{self._taps}", None, prompt=text)
         if self._connected.is_set():
             await self._keypad_context(text)
         return True

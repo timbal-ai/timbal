@@ -172,7 +172,8 @@ class TestVoiceSession:
 
 
 class TestLiveSession:
-    async def test_keypad_first_turn_inherits_caller_data_from_the_session_task(self) -> None:
+    @pytest.mark.parametrize("before_run", [True, False])
+    async def test_keypad_first_turn_inherits_caller_data_from_the_session_task(self, before_run: bool) -> None:
         seen = []
 
         async def caller() -> str:
@@ -190,11 +191,51 @@ class TestLiveSession:
                 if isinstance(event, SessionStarted):
                     started.set()
 
+        if before_run:
+            # SIP prepares the socket before publishing the track and starting run().
+            await s.prepare()
+            assert s.submit_dtmf("#")
+            await _settle()
+            assert not s.delegations
         task = asyncio.create_task(drive())
-        await asyncio.wait_for(started.wait(), 5)
-        assert s.submit_dtmf("#")
+        if not before_run:
+            await asyncio.wait_for(started.wait(), 5)
+            assert s.submit_dtmf("#")
         await asyncio.wait_for(task, 5)
         assert seen == ["+34111"]
+
+    async def test_hangup_before_run_drops_an_early_keypad_entry(self) -> None:
+        backend = AsyncMock(return_value="Done.")
+        s = LiveSession(FakeLiveTransport([CLOSED]), on_delegation=backend)
+        await s.prepare()
+        assert s.submit_dtmf("#")
+        await _settle()
+        await asyncio.wait_for(s.close(), 1)
+        backend.assert_not_awaited()
+        assert not s.delegations
+
+    async def test_keypad_entries_keep_their_order_across_startup(self) -> None:
+        t = FakeLiveTransport(["<hold>", CLOSED])
+        prompts = []
+
+        async def backend(_session, _did, prompt):
+            prompts.append(prompt)
+            if len(prompts) == 2:
+                t.release()
+            return "Done."
+
+        s = LiveSession(t, on_delegation=backend)
+        await s.prepare()
+        for key in "1#":
+            assert s.submit_dtmf(key)
+        await _settle()
+        # One entry is waiting and the next is queued when the call starts.
+        for key in "2#":
+            assert s.submit_dtmf(key)
+        async with asyncio.timeout(5):
+            async for _ in s.run(_mic()):
+                pass
+        assert prompts == [e.text for e in s.transcript] == ["Keypad: 1#", "Keypad: 2#"]
 
     async def test_keys_during_reconnect_reach_the_new_socket_before_the_answer(self) -> None:
         reconnecting, answered = asyncio.Event(), asyncio.Event()
@@ -260,8 +301,9 @@ class TestLiveSession:
         from timbal.voice.events import TranscriptEntry
 
         s = LiveSession(FakeLiveTransport([CLOSED]), Agent(name="backend", model=TestModel(responses=["ok"])))
-        monkeypatch.setattr(s, "_start_delegation", lambda *a, **k: None)
+        monkeypatch.setattr(s, "_start_delegation", lambda *_args, **_kwargs: None)
         monkeypatch.setattr(s, "context", AsyncMock())
+        s._keypad_ready.release()
         # A caller row of this connection that began 2 s in.
         s._transcript_starts[:] = [(0, 2000)]
         s._transcript[:] = [TranscriptEntry(role="user", text="Hola")]
