@@ -622,7 +622,9 @@ async def _update(
     record = _content(await _send(connection, "GET", path, path, params=_params(shop_id)), path)
     current: dict[str, Any] = {}
     for element in record:
-        # PrestaShop marks what it computes as not filterable, and refuses or misreads it when it comes back.
+        # What has a getter of its own is marked as not filterable. It is not a column of the record, so a PUT
+        # without it changes nothing. Sent back, manufacturer_name and quantity are refused, and
+        # position_in_category, id_default_image and the like run their setters, which fail or rewrite other rows.
         computed = element.get("notFilterable") == "true" or element.tag in _COMPUTED_FIELDS
         if computed or element.tag in ("id", "associations"):
             continue

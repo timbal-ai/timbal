@@ -669,6 +669,15 @@ class TestUpdate:
         assert languages(record, "name") == {"1": "Mug", "2": "Tazón"}
         assert record.find("associations") is None
 
+    async def test_before_8_does_not_run_the_setters_of_what_does_not_change(self, shop: Shop) -> None:
+        """Left out, PrestaShop keeps them. Sent back, position 0 is refused, and the others rewrite other tables."""
+        fields = ("id_default_image", "id_default_combination", "position_in_category", "type")
+        virtual = "".join(f'<{field} notFilterable="true">0</{field}>' for field in fields)
+        stored = xml(f"<product><id>1</id>{virtual}<reference>M-1</reference></product>")
+        shop.answers(refusal(*NO_PATCH), stored, xml(STORED))
+        await call(ps.PrestaShopUpdateProduct(), product_id=1, active=True)
+        assert leaf_texts(shop.sent()) == {"id": "1", "reference": "M-1", "active": "1"}
+
     async def test_before_8_keeps_the_private_fields_without_returning_them(self, shop: Shop) -> None:
         stored = "<customer><id>1</id><passwd>hash</passwd><secure_key>s</secure_key><company>A</company></customer>"
         shop.answers(refusal(*NO_PATCH), xml(stored), xml(stored))
