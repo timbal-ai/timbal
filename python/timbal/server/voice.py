@@ -285,7 +285,8 @@ def merge_voice_config(runnable: Any) -> VoiceConfig:
         # must only be present here when the agent actually declared it — a
         # dumped ``None`` from the env base would read as "declared: silence".
         **base.model_dump(exclude={"outbound_greeting"}),
-        **{k: v for k, v in vc.items() if v is not None and k not in skip},
+        # An explicit None disables keypad turns. Omitting the setting inherits the default.
+        **{k: v for k, v in vc.items() if k not in skip and (v is not None or k == "dtmf_timeout_secs")},
     }
     # An empty selector means inherit, not "disable speech". Keep the
     # operator's configured voice before falling back to a provider default.
@@ -1439,6 +1440,7 @@ def build_voice_session(
         greeting=(None if greeting is None else ((greeting.text or "")[:80] or "<generated>")),
         user_idle=merged.user_idle is not None,
         hangup_grace_secs=merged.hangup_grace_secs,
+        dtmf_timeout_secs=merged.dtmf_timeout_secs,
         hesitation_rate=merged.hesitation.rate if merged.hesitation is not None else None,
     )
 
@@ -1496,6 +1498,8 @@ def build_voice_session(
         session_kwargs["tts_rhythm"] = merged.tts_rhythm
     if merged.hangup_grace_secs is not None:
         session_kwargs["hangup_grace_secs"] = merged.hangup_grace_secs
+    # Always: None is how a server turns keypad turns off.
+    session_kwargs["dtmf_timeout_secs"] = merged.dtmf_timeout_secs
     if merged.turn_timeout_secs is not None:
         try:
             session_kwargs["turn_timeout_secs"] = float(merged.turn_timeout_secs)
@@ -1798,6 +1802,7 @@ def _build_live_session(
         # relayed, and a reply in another language gets translated on the fly.
         reply_language=language_tag,
         hangup_grace_secs=merged.hangup_grace_secs,
+        dtmf_timeout_secs=merged.dtmf_timeout_secs,
         **live_kwargs,
     )
     meta: dict[str, Any] = {

@@ -272,6 +272,22 @@ class TestTwilioBridge:
         # μ-law 0xFF decodes to digital zero — silence in, silence out.
         assert set(pushed) == {0}
 
+    def test_keypad_digits_reach_the_session(self, monkeypatch, tmp_path) -> None:
+        pytest.importorskip("av")
+        from timbal.voice import VoiceSession
+
+        pressed: list[str] = []
+        monkeypatch.setattr(VoiceSession, "submit_dtmf", lambda self, digit: pressed.append(digit) or True)
+        app = _setup_app(monkeypatch, tmp_path, _make_manual_stt_class(), _make_tts_class(_TTS_CHUNK))
+        with TestClient(app) as client, client.websocket_connect("/voice/twilio/stream") as ws:
+            ws.send_json({"event": "connected"})
+            ws.send_json(_twilio_start_frame())
+            for digit in "12#":
+                ws.send_json({"event": "dtmf", "streamSid": "MZ_test_stream", "dtmf": {"track": "inbound_track", "digit": digit}})
+            ws.send_json({"event": "stop", "streamSid": "MZ_test_stream", "stop": {}})
+            _collect_frames(ws)
+        assert pressed == ["1", "2", "#"]
+
     def test_live_pipeline_resamples_to_the_session_rate(self, monkeypatch, tmp_path) -> None:
         # Bugbot: build_voice_session pins a paced live session to 24 kHz (as
         # LiveKit/WebRTC do) but the bridge kept resampling with the configured
