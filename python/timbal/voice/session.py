@@ -2422,7 +2422,9 @@ class VoiceSession:
         # The in-flight turn's run, from its first event until the turn ends.
         self._turn_run_context: RunContext | None = None
         # Where the caller was when each of the latest runs began (see :meth:`superseded`).
-        self._run_marks: dict[str, tuple[float, int] | None] = {}
+        self._run_marks: dict[str, tuple[float, int]] = {}
+        # The runs among them whose turn was aborted, with the calls that had returned by then.
+        self._aborted_runs: dict[str, frozenset[str]] = {}
         self._remote_hangups: dict[asyncio.Task, tuple[str, str | None]] = {}
         # A store notify() made before any turn had a run to hang it on; the
         # first turn's run adopts it.
@@ -3248,11 +3250,9 @@ class VoiceSession:
     def _abort_turn_hangups(self, reply: Reply) -> None:
         if (ctx := self._turn_run_context) is None:
             return
-        interrupted = self.superseded(ctx.id)
-        self._run_marks[ctx.id] = None  # Also refuse a request still on its way.
+        self._aborted_runs[ctx.id] = frozenset(reply.returned_calls)  # Also for a request still on its way.
         for task, (run_id, call_id) in self._remote_hangups.items():
-            # A tool that already returned left a background job. A later timeout can't cancel it.
-            if run_id == ctx.id and (interrupted or call_id not in reply.returned_calls):
+            if run_id == ctx.id and self.superseded(run_id, call_id):
                 task.cancel()
 
     async def commit_hangup(self) -> bool:
@@ -7652,15 +7652,23 @@ class VoiceSession:
     def _mark_run(self, run_id: str) -> None:
         self._run_marks[run_id] = (self._caller.taken_at, self._interrupt_serial)
         while len(self._run_marks) > 32:
-            del self._run_marks[next(iter(self._run_marks))]
+            self._aborted_runs.pop(oldest := next(iter(self._run_marks)), None)
+            del self._run_marks[oldest]
 
-    def superseded(self, run_id: str) -> bool:
+    def superseded(self, run_id: str, call_id: str | None = None) -> bool:
         """The turn of ``run_id`` was aborted, or the caller has moved on since it ran.
 
         For a request that turn made from another process, which can arrive after it: made here, it would have been
         cancelled with the turn, or by what the caller said since. False for a run this call does not know (yet).
+
+        ``call_id`` is the call that asks. One that had returned when its turn timed out or failed left a job of its
+        own, which goes on: only the caller supersedes it.
         """
-        return run_id in self._run_marks and self._run_marks[run_id] != (self._caller.taken_at, self._interrupt_serial)
+        if (mark := self._run_marks.get(run_id)) is None:
+            return False
+        if mark != (self._caller.taken_at, self._interrupt_serial):
+            return True
+        return run_id in self._aborted_runs and call_id not in self._aborted_runs[run_id]
 
     def _on_turn_run_started(self, followup: Followup | None) -> None:
         """The turn's run exists: mark it the call's own, hang the call's store on it, stamp an event turn."""

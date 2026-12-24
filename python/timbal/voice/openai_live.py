@@ -1556,7 +1556,7 @@ class LiveSession:
     def _request_for_run(self, run_id: str) -> dict[str, Any] | None:
         return next((r for r in self._delegations.values() if r.get("run_id") == run_id), None)
 
-    def superseded(self, run_id: str) -> bool:
+    def superseded(self, run_id: str, _call_id: str | None = None) -> bool:
         """The caller has asked for something else since the request ``run_id`` answers. See ``VoiceSession``."""
         asked = self._request_for_run(run_id)
         return asked is not None and any(r["seq"] > asked["seq"] and not r["event"] for r in self._delegations.values())

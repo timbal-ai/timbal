@@ -110,7 +110,7 @@ class Session:
 
     closed = False
 
-    def superseded(self, _run_id: str) -> bool:
+    def superseded(self, _run_id: str, _call_id: str | None = None) -> bool:
         return False
 
     def __init__(self) -> None:
@@ -609,9 +609,10 @@ async def test_a_job_that_asks_during_its_turn_outlives_it(monkeypatch: pytest.M
     await _run(line.session, line.stt, drive)
 
 
-@pytest.mark.parametrize("delayed", [False, True])
-async def test_a_background_goodbye_survives_a_timeout_after_its_tool_returns(
-    monkeypatch: pytest.MonkeyPatch, delayed: bool
+@pytest.mark.parametrize("method", ["commit_hangup", "end_call"])
+@pytest.mark.parametrize("arrives", ["during the tool", "after the tool", "after the timeout"])
+async def test_a_background_hang_up_survives_a_timeout_after_its_tool_returns(
+    monkeypatch: pytest.MonkeyPatch, arrives: str, method: str
 ) -> None:
     model = _GatedModel(_tool_call("ask"), "Bye!", gate_at=1)
     line, jobs = Line(monkeypatch, model=model), []
@@ -619,20 +620,47 @@ async def test_a_background_goodbye_survives_a_timeout_after_its_tool_returns(
     line.session.hangup_grace_secs = 0.8
 
     async def ask(remote: RemoteVoiceSession) -> None:
-        jobs.append(asyncio.create_task(remote.commit_hangup()))
-        if not delayed:
+        if method == "end_call":
+            remote.end_call()
+        else:
+            jobs.append(asyncio.create_task(remote.commit_hangup()))
+        if arrives == "during the tool":
             line.go.set()
-            await _until(lambda: line.session._hangup_commits > 0)
+            await _until(lambda: line.session._hangup_commits > 0 or line.session._end_call_task is not None)
 
     line.ask = ask  # type: ignore[method-assign]
 
     async def drive(events: list[Any]) -> None:
         await line.says("Goodbye.")
         await asyncio.wait_for(model.entered.wait(), 5)  # Only the second model step is still running.
-        line.go.set()  # The request can reach the session on either side of the tool result.
+        if arrives == "after the tool":
+            line.go.set()  # The request can reach the session on either side of the tool result.
         await _until(lambda: any(isinstance(e, SessionError) and "timed out" in e.message for e in events))
-        assert await asyncio.wait_for(jobs[0], 5) is True
+        line.go.set()
+        for job in jobs:
+            assert await asyncio.wait_for(job, 5) is True
         await _until(lambda: line.session.closed)
+
+    await _run(line.session, line.stt, drive)
+
+
+async def test_a_hang_up_of_a_tool_the_timeout_cut_is_refused_when_it_arrives(monkeypatch: pytest.MonkeyPatch) -> None:
+    line = Line(monkeypatch)
+    line.session.turn_timeout_secs = 0.4
+
+    async def ask(remote: RemoteVoiceSession) -> None:
+        remote.end_call()
+        await asyncio.sleep(3600)  # never returned: here, it would have been cancelled with the turn
+
+    line.ask = ask  # type: ignore[method-assign]
+
+    async def drive(events: list[Any]) -> None:
+        await line.says("Goodbye.")
+        await _until(lambda: any(isinstance(e, SessionError) and "timed out" in e.message for e in events))
+        line.go.set()
+        await asyncio.gather(*remote_session._SENDING)
+        await asyncio.sleep(0.5)
+        assert line.session._end_call_task is None and not line.session.closed
 
     await _run(line.session, line.stt, drive)
 

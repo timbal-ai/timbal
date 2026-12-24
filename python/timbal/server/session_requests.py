@@ -116,9 +116,10 @@ async def answer_session_request(session: Any, raw: Any, *, token: str) -> dict[
 async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[str, Any]:
     run = getattr(session, method)
     call_ids, run_id = args.pop("call_ids", []), args.pop("run_id", None)
+    call_id = str(call_ids[0]) if call_ids else None  # the one that asks; the others are around it
     try:
         if method in ("commit_hangup", "end_call") and run_id is not None:
-            if session.superseded(run_id):
+            if session.superseded(run_id, call_id):
                 # It was on its way while the caller went on: here, their words would have called it off.
                 logger.info("voice_session_request_late", method=method, run_id=run_id)
                 _note_hangup_asked(session, call_ids)
@@ -139,7 +140,7 @@ async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[st
             return {"result": applied}
         _note_hangup_asked(session, call_ids)
         if run_id is not None and (for_run := getattr(session, "_commit_hangup_for_run", None)) is not None:
-            return {"result": bool(await for_run(run_id, str(call_ids[0]) if call_ids else None))}
+            return {"result": bool(await for_run(run_id, call_id))}
         return {"result": bool(await run())}
     except (TypeError, ValueError) as e:
         return _refused("invalid", str(e))
