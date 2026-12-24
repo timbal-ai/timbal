@@ -29,6 +29,12 @@ def test_reply_language_unset_still_follows_the_stt_hint() -> None:
     assert VoiceConfig(language="en").reply_language is None
 
 
+@pytest.mark.parametrize("detected", ["multi", "Multi", " auto "])
+def test_a_transcriber_that_detects_the_language_pins_no_reply(detected: str) -> None:
+    assert resolve_reply_language(None, detected) is None
+    assert resolve_reply_language("ca", detected) == "ca"
+
+
 def test_follow_and_a_tag_do_not_rewrite_the_hint() -> None:
     assert parse_reply_language("follow") == "follow"
     assert resolve_reply_language("follow", "en") is None

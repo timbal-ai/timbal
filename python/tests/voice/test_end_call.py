@@ -32,7 +32,7 @@ from timbal.voice.playback import map_played_bytes_to_text
 from timbal.voice.session import _caller_ends_call, _hangup_farewell_phrase, _hangup_utterance_kind
 
 from .test_session import FakePlaybackTracker, MockTTS, _FakeEndpointer
-from .test_voice_events import _Model, _session, _texts, _until
+from .test_voice_events import _Model, _session, _texts, _tool_call, _until
 
 GOODBYE = "Perfecto, hasta luego."
 
@@ -1874,6 +1874,23 @@ class TestHangupFillerAndRearm:
         assert await session.commit_hangup()
         assert tts.synthesized_texts == [expected]
         await session.close()
+
+    @pytest.mark.parametrize(("heard", "expected"), [("es", "Adiós."), ("ca", "Adéu."), (None, "Goodbye.")])
+    async def test_fallback_farewell_with_a_transcriber_that_detects_the_language(self, heard, expected) -> None:
+        """``language="multi"`` names no language: the farewell is in the one the transcriber reported."""
+
+        async def hang_up() -> bool:
+            return await current_voice_session().commit_hangup()
+
+        session, stt, tts = _session(
+            _Model("Claro.", _tool_call("hang_up"), ""), tools=[hang_up], audio_input=AudioInputConfig(language="multi")
+        )
+        call = await _call(session, [])
+        await stt.inject(TranscriptEvent(type="committed", text="Quiero cambiar mi cita, por favor.", language=heard))
+        await _until(lambda: "Claro." in tts.synthesized_texts and not session._assistant_active)
+        await stt.inject(TranscriptEvent(type="committed", text="Adiós."))
+        await asyncio.wait_for(call, timeout=5.0)
+        assert tts.synthesized_texts == ["Claro.", expected]
 
     async def test_hangup_stops_a_filler_beat_already_waiting(self, monkeypatch) -> None:
         session, _, _ = _session(_Model(), tracker=FakePlaybackTracker(), tool_beat_secs=5.0, hangup_grace_secs=0.05)
