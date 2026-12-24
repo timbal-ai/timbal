@@ -175,6 +175,13 @@ def bound_teardown(scope: anyio.CancelScope | None, timeout: float | None = None
         scope.deadline = min(scope.deadline, asyncio.get_running_loop().time() + grace)
 
 
+async def _reject_redirect(response: httpx.Response) -> None:
+    if response.has_redirect_location:
+        raise httpx.HTTPStatusError(
+            f"HTTP {response.status_code}: MCP redirects disabled", request=response.request, response=response
+        )
+
+
 @asynccontextmanager
 async def connect_http(server: "MCPServer") -> AsyncIterator[ClientSession]:
     assert server.url is not None
@@ -185,6 +192,9 @@ async def connect_http(server: "MCPServer") -> AsyncIterator[ClientSession]:
         follow_redirects=server.follow_redirects,
         event_hooks={"request": [_note_request_sent], "response": [_note_response_headers]},  # _fail_unanswered
     ) as http_client:
+        # MCP 1.30 follows same-origin redirects itself, ignoring the client's follow_redirects setting.
+        if not server.follow_redirects:
+            http_client.event_hooks["response"].append(_reject_redirect)
         _note_posts(http_client)  # _fail_unanswered
         failure = None
         with anyio.CancelScope() as transport_scope:

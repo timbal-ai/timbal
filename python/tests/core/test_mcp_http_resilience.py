@@ -1223,6 +1223,34 @@ class TestStatusErrors:
             finally:
                 await client.close()
 
+    async def test_redirect_opt_out_stops_before_initializing_the_target(self):
+        with _status_server() as (server, url):
+            redirect = url.rsplit("/", 1)[0] + "/redirect"
+            client = MCPServer(name="st", transport="http", url=redirect, follow_redirects=False)
+            try:
+                with pytest.raises(ConnectionError, match="307"):
+                    await asyncio.wait_for(client.resolve(), 10)
+                assert not server.init_started.is_set()
+            finally:
+                await client.close()
+
+    async def test_redirect_opt_out_still_allows_auth_retries(self):
+        # HTTPX counts auth retries against max_redirects, even when follow_redirects is false.
+        class Refresh(httpx.Auth):
+            def auth_flow(self, request):
+                response = yield request
+                if response.status_code == 401:
+                    server.init_status = None
+                    yield request
+
+        with _status_server(init_status=401) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, follow_redirects=False, auth=Refresh())
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.inits == 1
+            finally:
+                await client.close()
+
     async def test_a_status_error_after_a_redirect_is_the_requests_own(self):
         """A POST redirected (``307``) before its status: the request that got it carries the POST's body."""
         with _status_server() as (server, url):
