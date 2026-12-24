@@ -884,6 +884,12 @@ class TestRetries:
         assert len(google.requests) == 1
         assert ("may have been made" in str(error)) == (status == 503)
 
+    async def test_a_long_error_does_not_hide_that_a_write_may_have_been_made(self, google: Google) -> None:
+        error = await failure(google, refusal(503, "UNAVAILABLE", "x" * 5_000), write=True)
+        assert "xxx..." in str(error)
+        assert str(error).endswith("may have been made: read it before trying again.")
+        assert len(str(error)) < 1_200
+
     async def test_a_write_cut_after_leaving_may_have_been_made(self, google: Google) -> None:
         error = await failure(google, httpx.ReadTimeout("slow"), write=True)
         assert "may have been made: read it before trying again" in str(error)

@@ -280,10 +280,11 @@ def _refusal(response: "httpx.Response", what: str, *, write: bool) -> GoogleMer
     if reason:
         message += f" ({reason})"
     message += f": {error['message']}" if error.get("message") else "."
-    if write and status >= 500:
-        message += f" The change to {what} may have been made: read it before trying again."
     if len(message) > _MAX_MESSAGE:
         message = f"{message[:_MAX_MESSAGE]}..."
+    # After the cut: a long error must not hide it.
+    if write and status >= 500:
+        message += f" The change to {what} may have been made: read it before trying again."
     return GoogleMerchantError(message, status=status, reason=reason)
 
 
@@ -446,6 +447,8 @@ def _changes(product: dict[str, Any]) -> tuple[dict[str, Any], str]:
         body["productAttributes"] = kept
     if kept := [item for item in custom if item.get("value") is not None or item.get("groupValues")]:
         body["customAttributes"] = kept
+    # The reference of the method says `custom_attribute.`, which is not a field. Google's guide and samples use the
+    # field: https://developers.google.com/merchant/api/guides/products/frequent-updates
     mask = [f"productAttributes.{name}" for name in attributes] + [f"customAttributes.{name}" for name in names]
     return body, ",".join(mask)
 
