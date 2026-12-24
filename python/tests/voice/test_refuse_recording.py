@@ -230,10 +230,12 @@ async def test_what_a_remote_request_logs_is_the_calls_own() -> None:
     assert any(line["event"] == "end_call_refused" for line in lines) and "secret" not in str(lines)
 
 
-@pytest.mark.parametrize("refused", [True, False])
-async def test_the_agents_own_process_goes_quiet_too(refused: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("refused,other_calls", [(False, 0), (True, 0), (True, 1000)])
+async def test_the_agents_own_process_goes_quiet_too(
+    refused: bool, other_calls: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # It has no session: it knows the call by its handle, turn after turn.
-    monkeypatch.setattr(voice_context, "_REFUSED_CALLS", {})
+    monkeypatch.setattr(voice_context, "_REFUSED_CALLS", set())
     transport = httpx.MockTransport(lambda _request: httpx.Response(200, json={"result": True}))
     monkeypatch.setattr(remote_session, "_http_client", lambda: httpx.AsyncClient(transport=transport))
     control = {"url": f"https://api.example.com/calls/{refused}", "token": "t"}
@@ -245,16 +247,22 @@ async def test_the_agents_own_process_goes_quiet_too(refused: bool, monkeypatch:
 
     async def turn(call_control: Any) -> None:
         set_run_context(RunContext(call_control=call_control))
+        structlog.get_logger().info("caller", text_preview="Caller preview.")
         model = _Model(_tool_call("helper"), "The secret is safe.").model
         agent = Agent(name="a", model=model, tools=[Tool(name="helper", handler=helper)])
         assert (await agent(prompt="My number is a secret.").collect()).status.code == "success"
 
     if refused:
         assert await RemoteVoiceSession(CallControl(**control)).refuse_recording()
+    # Other callers can refuse between two turns of this same call.
+    for i in range(other_calls):
+        voice_context.note_recording_refused(CallControl(url=f"https://api.example.com/calls/other-{i}", token="t"))
     with logged() as lines:
         await turn(control)
         assert {line["path"].split(".")[0] for line in lines if line["event"] == "START"} == {"a", "nested"}
         assert ("secret" in str(lines)) is not refused
+        assert ("Caller preview." in str(lines)) is not refused
         lines.clear()
         await turn({**control, "url": "https://api.example.com/calls/another"})
         assert "secret" in str(lines)  # somebody else's call is logged as ever
+        assert "Caller preview." in str(lines)
