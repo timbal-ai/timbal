@@ -43,7 +43,6 @@ TOOLS = [
 ]
 READERS = {
     "WhatsAppGetMedia",
-    "WhatsAppDownloadMedia",
     "WhatsAppListTemplates",
     "WhatsAppGetTemplate",
     "WhatsAppListPhoneNumbers",
@@ -892,8 +891,10 @@ class TestDownload:
 
         monkeypatch.setattr(File, "persist", persist)
         graph.answers(media(mime), httpx.Response(200, content=b"abc"))
-        [details] = await call(wa.WhatsAppDownloadMedia(), media_id="7")
+        tool = wa.WhatsAppDownloadMedia()
+        [details] = await call(tool, media_id="7")
         assert details == {"media_id": "7", "mime_type": mime, "size_bytes": 3, "file": "saved b'abc'"}
+        assert not tool.read_only  # it writes that copy, so a run that may only read is not offered it
 
     async def test_a_large_file_is_saved(self, graph: Graph, monkeypatch: pytest.MonkeyPatch) -> None:
         async def persist(_file: File) -> str:

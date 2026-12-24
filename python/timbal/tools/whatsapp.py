@@ -22,7 +22,8 @@ What shapes these tools, from https://developers.facebook.com/documentation/busi
 - Nothing that changes something is ever repeated: when the connection is cut, the message may already be on its way.
 - A number without its country code gets the one of the business in front, and reaches a stranger. It is refused here.
 
-Reading tools declare ``read_only``. The others write to a person or change the account.
+Reading tools declare ``read_only``. The others write to a person or change the account, and ``WhatsAppDownloadMedia``
+saves a copy of the files a model cannot be shown.
 """
 
 import asyncio
@@ -965,7 +966,7 @@ class _WhatsAppTool(Tool):
 
 
 class _WhatsAppReadTool(_WhatsAppTool):
-    """A tool that only sends GET requests."""
+    """A tool that only sends GET requests, and saves nothing."""
 
     read_only: bool = True
 
@@ -1419,7 +1420,8 @@ class WhatsAppGetMedia(_WhatsAppReadTool):
         super().__init__(handler=_get_media, **kwargs)
 
 
-class WhatsAppDownloadMedia(_WhatsAppReadTool):
+class WhatsAppDownloadMedia(_WhatsAppTool):
+    # Not read_only: what a model cannot be shown is saved, on disk or in the platform.
     name: str = "whatsapp_download_media"
     description: str | None = (
         "Download a file a person sent by WhatsApp. Images, PDF, Word, Excel and text files are shown to you. For "
