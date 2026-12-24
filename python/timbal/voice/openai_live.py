@@ -71,6 +71,7 @@ from ..types.events import ApprovalEvent, InteractionEvent, OutputEvent, StartEv
 from ..types.events.delta import DeltaEvent, Text, TextDelta, ToolUse
 from ..types.message import Message
 from .config import normalize_hangup_grace_secs
+from .dtmf import DEFAULT_DTMF_TIMEOUT_SECS, KeypadBuffer
 from .events import (
     AgentApproval,
     AgentInteraction,
@@ -823,6 +824,7 @@ class LiveSession:
         prompt_call_context_keys: list[str] | None = None,
         reply_language: str | None = None,
         hangup_grace_secs: float | None = None,
+        dtmf_timeout_secs: float | None = DEFAULT_DTMF_TIMEOUT_SECS,
         session_id: str | None = None,
         recorder: Any = None,
         session_run: bool = True,
@@ -857,6 +859,9 @@ class LiveSession:
         another language makes the voice model translate on the fly). None: it
         follows the caller's latest message."""
         self.hangup_grace_secs = normalize_hangup_grace_secs(hangup_grace_secs)
+        #: Pause that ends a keypad entry (:meth:`submit_dtmf`); None ignores keypad digits.
+        self.dtmf_timeout_secs = dtmf_timeout_secs
+        self._keypad: KeypadBuffer | None = None
         #: Set by the transport on a phone call (see :class:`~timbal.voice.VoiceSession`).
         self.call_control: Any = None
         #: Hands this call to another number: ``await call_transferer(to)``, raising when the provider refuses.
@@ -1152,6 +1157,9 @@ class LiveSession:
     async def close(self) -> None:
         if not self._closed:
             self._closed = True
+            if self._keypad is not None:
+                # Keys still being collected were never a turn: the caller hung up first.
+                await self._keypad.aclose()
             # A carrier can close the media stream before its transfer API
             # answers. Give an already sent request the same grace as VoiceSession.
             deadline = self._transfer_deadline
@@ -1244,6 +1252,41 @@ class LiveSession:
         self._start_delegation(f"app_answer_{self._taps}", None, prompt=text)
         with contextlib.suppress(Exception):
             await self.context(f"The caller answered in the app: {text}")
+        return True
+
+    def submit_dtmf(self, digit: str) -> bool:
+        """Take one keypad digit the caller pressed on a phone call (DTMF).
+
+        Digits are collected as on :meth:`VoiceSession.submit_dtmf`. GPT-Live
+        did not hear the keys, so the entry goes to the backend agent directly,
+        like a tapped answer, and the voice model is told what was typed.
+        Returns whether the digit was taken.
+        """
+        if self._closed or self.dtmf_timeout_secs is None or self.started_at is None:
+            return False
+        if self._keypad is None:
+            self._keypad = KeypadBuffer(self.dtmf_timeout_secs, self._submit_keypad)
+        return self._keypad.feed(digit)
+
+    async def _submit_keypad(self, text: str) -> bool:
+        if self._closed or (self.agent is None and self.on_delegation is None):
+            return False
+        # The keys are the caller's words in the record, as on the cascaded pipeline:
+        # placed at this moment on the session clock, among the rows around it.
+        now_ms = (
+            int((time.monotonic() - self._generation_started_at) * 1000)
+            if self._generation_started_at is not None
+            else 0
+        )
+        began = (self._generation, now_ms)
+        idx = bisect.bisect_right(self._transcript_starts, began)
+        self._transcript_starts.insert(idx, began)
+        self._transcript.insert(idx, TranscriptEntry(role="user", text=text))
+        await self._emit(TranscriptCommitted(text=text))
+        self._taps += 1
+        self._start_delegation(f"keypad_{self._taps}", None, prompt=text)
+        with contextlib.suppress(Exception):
+            await self.context(f"The caller typed on the phone keypad. {text}")
         return True
 
     def end_call(self, *, grace_secs: float | None = None) -> None:

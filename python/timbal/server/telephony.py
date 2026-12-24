@@ -814,7 +814,11 @@ async def serve_media_ws(
                     logger.info("telephony_call_stopped", provider=dialect.name, call_id=info.get("call_id"))
                     break
                 elif event == "dtmf":
-                    logger.info("telephony_dtmf", provider=dialect.name, digit=dialect.dtmf_digit(frame))
+                    digit = dialect.dtmf_digit(frame)
+                    logger.info("telephony_dtmf", provider=dialect.name, digit=digit)
+                    submit = getattr(session, "submit_dtmf", None)
+                    if digit and callable(submit):
+                        submit(str(digit))
                 elif event == "error":
                     logger.warning("telephony_provider_error", provider=dialect.name, detail=str(frame)[:300])
         except WebSocketDisconnect:

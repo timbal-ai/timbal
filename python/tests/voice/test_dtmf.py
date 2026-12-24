@@ -1,0 +1,171 @@
+"""Keypad digits (DTMF) the caller presses become one caller turn."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from unittest.mock import AsyncMock
+
+import pytest
+from pydantic import ValidationError
+from timbal import Agent
+from timbal.core.test_model import TestModel
+from timbal.voice import DelegationResult, LiveSession, SessionStarted, TranscriptCommitted, VoiceSession
+from timbal.voice.config import VoiceConfig
+from timbal.voice.dtmf import DEFAULT_DTMF_TIMEOUT_SECS, MAX_KEYPAD_DIGITS, KeypadBuffer
+
+from .test_openai_live import CLOSED, FakeLiveTransport, _mic
+from .test_session import MockSTT, MockTTS
+
+
+def _collector() -> tuple[list[str], KeypadBuffer]:
+    got: list[str] = []
+
+    async def on_entry(text: str) -> None:
+        got.append(text)
+
+    return got, KeypadBuffer(0.05, on_entry)
+
+
+async def _settle() -> None:
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+
+class TestKeypadBuffer:
+    async def test_a_pause_ends_the_entry(self) -> None:
+        got, keys = _collector()
+        assert keys.feed("1") and keys.feed("2")
+        await asyncio.sleep(0.02)
+        assert got == [] and keys.pending == "12"
+        await asyncio.sleep(0.1)
+        assert got == ["Keypad: 12"] and keys.pending == ""
+
+    async def test_hash_ends_the_entry_at_once(self) -> None:
+        got, keys = _collector()
+        for key in "45#":
+            keys.feed(key)
+        await _settle()
+        assert got == ["Keypad: 45#"]
+
+    async def test_each_entry_is_its_own_turn(self) -> None:
+        got, keys = _collector()
+        for key in "1#2#":
+            keys.feed(key)
+        await _settle()
+        assert got == ["Keypad: 1#", "Keypad: 2#"]
+
+    async def test_only_keypad_keys_are_taken(self) -> None:
+        _, keys = _collector()
+        assert not keys.feed("x")
+        assert not keys.feed("")
+        assert not keys.feed("12")
+        assert keys.feed("a") and keys.feed(" * ")
+        assert keys.pending == "A*"
+
+    async def test_a_long_entry_is_handed_on_without_waiting(self) -> None:
+        got, keys = _collector()
+        for _ in range(MAX_KEYPAD_DIGITS):
+            keys.feed("7")
+        await _settle()
+        assert got == ["Keypad: " + "7" * MAX_KEYPAD_DIGITS]
+
+    async def test_hanging_up_drops_unfinished_keys(self) -> None:
+        got, keys = _collector()
+        keys.feed("1")
+        await keys.aclose()
+        await asyncio.sleep(0.1)
+        assert got == [] and not keys.feed("2")
+
+    async def test_a_failing_receiver_does_not_raise(self) -> None:
+        async def boom(_text: str) -> None:
+            raise RuntimeError("down")
+
+        keys = KeypadBuffer(0.05, boom)
+        keys.feed("#")
+        await _settle()  # logged, not raised
+
+
+class TestConfig:
+    def test_default_and_bounds(self) -> None:
+        assert VoiceConfig().dtmf_timeout_secs == DEFAULT_DTMF_TIMEOUT_SECS
+        assert VoiceConfig(dtmf_timeout_secs=None).dtmf_timeout_secs is None
+        for bad in (0, -1, 11, float("inf")):
+            with pytest.raises(ValidationError):
+                VoiceConfig(dtmf_timeout_secs=bad)
+
+    def test_the_server_setting_reaches_both_pipelines(self) -> None:
+        from timbal.server.voice import build_voice_session
+
+        agent = Agent(name="a", model=TestModel(responses=["ok"]))
+        cascaded, _ = build_voice_session(agent, VoiceConfig(stt_provider="elevenlabs", dtmf_timeout_secs=3.0), {})
+        assert cascaded.dtmf_timeout_secs == 3.0
+        off, _ = build_voice_session(agent, VoiceConfig(stt_provider="elevenlabs", dtmf_timeout_secs=None), {})
+        assert off.dtmf_timeout_secs is None
+        live, meta = build_voice_session(agent, VoiceConfig(pipeline="live", dtmf_timeout_secs=2.0), {}, paced=True)
+        assert meta["pipeline"] == "live" and live.dtmf_timeout_secs == 2.0
+
+    def test_a_caller_cannot_change_it(self) -> None:
+        from timbal.server.voice import merge_client_voice_overrides
+
+        merged = merge_client_voice_overrides(VoiceConfig(dtmf_timeout_secs=None), {"dtmf_timeout_secs": 1.0})
+        assert merged.dtmf_timeout_secs is None
+
+
+def _voice_session(**kwargs: object) -> VoiceSession:
+    agent = Agent(name="test_voice", model=TestModel(responses=["ok"]), tools=[])
+    return VoiceSession(agent=agent, stt=MockSTT(), tts=MockTTS(), turn_detector="heuristic", **kwargs)
+
+
+class TestVoiceSession:
+    async def test_keys_become_one_caller_turn(self) -> None:
+        session = _voice_session(dtmf_timeout_secs=0.05)
+        session.started_at = time.time()
+        session.submit_user_text = AsyncMock(return_value=True)
+        assert session.submit_dtmf("4") and session.submit_dtmf("5")
+        await asyncio.sleep(0.1)
+        session.submit_user_text.assert_awaited_once_with("Keypad: 45")
+
+    async def test_not_before_the_call_starts_nor_when_turned_off(self) -> None:
+        session = _voice_session(dtmf_timeout_secs=0.05)
+        assert not session.submit_dtmf("1")
+        off = _voice_session(dtmf_timeout_secs=None)
+        off.started_at = time.time()
+        assert not off.submit_dtmf("1")
+
+    async def test_a_hang_up_drops_keys_still_being_collected(self) -> None:
+        session = _voice_session(dtmf_timeout_secs=0.05)
+        session.started_at = time.time()
+        session.submit_user_text = AsyncMock(return_value=True)
+        session.submit_dtmf("9")
+        await session.close()
+        await asyncio.sleep(0.1)
+        session.submit_user_text.assert_not_awaited()
+        assert not session.submit_dtmf("1")
+
+
+class TestLiveSession:
+    async def test_the_backend_answers_the_keypad_entry(self) -> None:
+        model = TestModel(responses=["Order 4521 ships today."])
+        agent = Agent(name="backend", model=model)
+        t = FakeLiveTransport(["<wait:commentary>", CLOSED])
+        s = LiveSession(t, agent, dtmf_timeout_secs=0.05, delegation_settle_ms=0)
+
+        async def drive() -> list:
+            events = []
+            async for ev in s.run(_mic()):
+                events.append(ev)
+                if isinstance(ev, SessionStarted):
+                    for key in "4521#":
+                        assert s.submit_dtmf(key)
+            return events
+
+        events = await asyncio.wait_for(drive(), 5)
+        assert [e.delegation_id for e in events if isinstance(e, DelegationResult)] == ["keypad_1"]
+        assert s.delegations["keypad_1"]["prompt"] == "Keypad: 4521#"
+        quiet = [c["content"] for c in t.commands("session.thinking.append")]
+        assert "The caller typed on the phone keypad. Keypad: 4521#" in quiet
+        assert t.commands("session.commentary.append")[-1]["content"] == "Order 4521 ships today."
+        # In the record as the caller's words, as on the cascaded pipeline.
+        assert [(e.role, e.text) for e in s.transcript] == [("user", "Keypad: 4521#")]
+        assert [e.text for e in events if isinstance(e, TranscriptCommitted)] == ["Keypad: 4521#"]

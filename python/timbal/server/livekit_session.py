@@ -1110,6 +1110,12 @@ async def _run_livekit_session(
             identity=identity,
         )
         asyncio.create_task(send_q.put(payload))
+        # The caller's keys are input for the agent (``dtmf_timeout_secs``). A
+        # person bridged into the call is not the caller and cannot type turns.
+        sess = session_holder.get("s")
+        submit = getattr(sess, "submit_dtmf", None)
+        if callable(submit) and (not caller_identity or identity == caller_identity):
+            submit(str(digit))
 
     room.on("track_subscribed", _on_sub)
     room.on("participant_disconnected", _on_participant_disconnected)
