@@ -132,8 +132,9 @@ _UNWRITABLE_MODELS = frozenset({"res.company", "res.partner.bank", "account.lock
 _STATUS_FIELDS = frozenset({"state", "auto_post"})
 #: Names of fields that hold a secret, a login or code the server runs.
 _PRIVATE_FIELD = re.compile(
-    r"passw|pwd|secret(?!ar)|token|credential|signup|oauth|passkey|"
-    r"(^|_)(key|keys|apikey|pin|otp|totp|pass|login|python)(_|$)"
+    r"passw|pwd|secret(?!ar)|token|credential|signup|oauth|passkey|(api|private)_?key|"
+    r"(^|_)(key|keys|pin|otp|totp|pass|login|python)(_|$)",
+    re.IGNORECASE,
 )
 _ADMIN_GROUPS = frozenset({"base.group_system", "base.group_erp_manager"})
 
