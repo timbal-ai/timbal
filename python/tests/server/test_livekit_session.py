@@ -690,6 +690,8 @@ class TestSipRuntime:
         press = room.handlers["sip_dtmf_received"]
         press(SimpleNamespace(digit="5", code=5, participant=SimpleNamespace(identity="+34111")))
         press(SimpleNamespace(digit="9", code=9, participant=SimpleNamespace(identity="+34999")))
+        press(SimpleNamespace(digit="8", code=8, participant=None))
+        press(SimpleNamespace(digit="7", code=7, participant=SimpleNamespace(identity="")))
         press(SimpleNamespace(digit="#", code=11, participant=SimpleNamespace(identity="+34111")))
         assert keys == ["5", "#"]
         task.cancel()

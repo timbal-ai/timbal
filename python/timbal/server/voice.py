@@ -284,7 +284,8 @@ def merge_voice_config(runnable: Any) -> VoiceConfig:
         # must only be present here when the agent actually declared it — a
         # dumped ``None`` from the env base would read as "declared: silence".
         **base.model_dump(exclude={"outbound_greeting"}),
-        **{k: v for k, v in vc.items() if v is not None and k not in skip},
+        # An explicit None disables keypad turns. Omitting the setting inherits the default.
+        **{k: v for k, v in vc.items() if k not in skip and (v is not None or k == "dtmf_timeout_secs")},
     }
     # An empty selector means inherit, not "disable speech". Keep the
     # operator's configured voice before falling back to a provider default.

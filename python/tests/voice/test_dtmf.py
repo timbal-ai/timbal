@@ -10,12 +10,14 @@ import pytest
 from pydantic import ValidationError
 from timbal import Agent
 from timbal.core.test_model import TestModel
+from timbal.state import get_run_context
 from timbal.voice import DelegationResult, LiveSession, SessionStarted, TranscriptCommitted, VoiceSession
 from timbal.voice.config import VoiceConfig
 from timbal.voice.dtmf import DEFAULT_DTMF_TIMEOUT_SECS, MAX_KEYPAD_DIGITS, KeypadBuffer
 
-from .test_openai_live import CLOSED, FakeLiveTransport, _mic
-from .test_session import MockSTT, MockTTS
+from .test_openai_live import CLOSED, FakeLiveTransport, _collect, _mic
+from .test_session import DelayedMockSTT, MockSTT, MockTTS
+from .test_voice_events import _tool_call
 
 
 def _collector() -> tuple[list[str], KeypadBuffer]:
@@ -105,6 +107,16 @@ class TestConfig:
         live, meta = build_voice_session(agent, VoiceConfig(pipeline="live", dtmf_timeout_secs=2.0), {}, paced=True)
         assert meta["pipeline"] == "live" and live.dtmf_timeout_secs == 2.0
 
+    @pytest.mark.parametrize(
+        "config",
+        [VoiceConfig(dtmf_timeout_secs=None), {"dtmf_timeout_secs": None}, lambda: {"dtmf_timeout_secs": None}],
+    )
+    def test_server_preserves_explicit_opt_out(self, config) -> None:
+        from timbal.server.voice import merge_voice_config
+
+        agent = Agent(name="a", model=TestModel(responses=["ok"]), voice_config=config)
+        assert merge_voice_config(agent).dtmf_timeout_secs is None
+
     def test_a_caller_cannot_change_it(self) -> None:
         from timbal.server.voice import merge_client_voice_overrides
 
@@ -143,8 +155,79 @@ class TestVoiceSession:
         session.submit_user_text.assert_not_awaited()
         assert not session.submit_dtmf("1")
 
+    @pytest.mark.parametrize("digit", ["1", "#", None])
+    async def test_stopping_the_event_stream_stops_keypad_input(self, digit: str | None) -> None:
+        session = _voice_session(dtmf_timeout_secs=0.05)
+        session.stt = DelayedMockSTT()
+        session.submit_user_text = AsyncMock(return_value=True)
+        stream = session.run(_mic())
+        while not isinstance(await anext(stream), SessionStarted):
+            pass
+        if digit:
+            assert session.submit_dtmf(digit)
+        await stream.aclose()
+        await asyncio.sleep(0.1)
+        session.submit_user_text.assert_not_awaited()
+        assert not session.submit_dtmf("2")
+
 
 class TestLiveSession:
+    async def test_keypad_first_turn_inherits_caller_data_from_the_session_task(self) -> None:
+        seen = []
+
+        async def caller() -> str:
+            """Look up the caller."""
+            seen.append((await get_run_context().get_session()).get("user_number"))
+            return "ok"
+
+        agent = Agent(name="backend", model=TestModel(responses=[_tool_call("caller"), "Done."]), tools=[caller])
+        t = FakeLiveTransport(["<wait:commentary>", CLOSED])
+        s = LiveSession(t, agent, call_context={"user_number": "+34111"})
+        started = asyncio.Event()
+
+        async def drive() -> None:
+            async for event in s.run(_mic()):
+                if isinstance(event, SessionStarted):
+                    started.set()
+
+        task = asyncio.create_task(drive())
+        await asyncio.wait_for(started.wait(), 5)
+        assert s.submit_dtmf("#")
+        await asyncio.wait_for(task, 5)
+        assert seen == ["+34111"]
+
+    async def test_keys_during_reconnect_reach_the_new_socket_before_the_answer(self) -> None:
+        reconnecting, answered = asyncio.Event(), asyncio.Event()
+
+        class Transport(FakeLiveTransport):
+            async def reconnect(self, *, input=None):
+                reconnecting.set()
+                await answered.wait()
+                return await super().reconnect(input=input)
+
+            async def send(self, event):
+                if not self.gen:
+                    raise ConnectionError("disconnected")
+                await super().send(event)
+
+        async def backend(_session, _did, _prompt):
+            answered.set()
+            return "Done."
+
+        t = Transport([], more_scripts=[["<wait:commentary>", CLOSED]])
+        s = LiveSession(t, on_delegation=backend, reconnect_backoff_secs=(0.0,))
+        task = asyncio.create_task(_collect(s))
+        await asyncio.wait_for(reconnecting.wait(), 5)
+        for key in "12#":
+            assert s.submit_dtmf(key)
+        await task
+        assert t.reconnect_inputs == [[]]
+        appends = ("session.thinking.append", "session.commentary.append")
+        assert [e["content"] for e in t.sent if e["type"] in appends] == [
+            "The caller typed on the phone keypad. Keypad: 12#",
+            "Done.",
+        ]
+
     async def test_the_backend_answers_the_keypad_entry(self) -> None:
         model = TestModel(responses=["Order 4521 ships today."])
         agent = Agent(name="backend", model=model)

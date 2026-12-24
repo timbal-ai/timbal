@@ -1968,6 +1968,7 @@ class VoiceSession:
         #: Pause that ends a keypad entry (:meth:`submit_dtmf`); None ignores keypad digits.
         self.dtmf_timeout_secs = dtmf_timeout_secs
         self._keypad: KeypadBuffer | None = None
+        self._keypad_stopped = False
         self._turn_audio_playing_until = 0.0
         # Wall-clock cap for one agent turn. ``<= 0`` disables. On expiry the
         # session emits SessionError, speaks ``turn_timeout_fallback`` if no
@@ -2659,11 +2660,17 @@ class VoiceSession:
         caller turn through :meth:`submit_user_text`, as ``"Keypad: 4521#"``.
         Returns whether the digit was taken. Call on the session's event loop.
         """
-        if self._closed or self.dtmf_timeout_secs is None or self.started_at is None:
+        if self._closed or self._keypad_stopped or self.dtmf_timeout_secs is None or self.started_at is None:
             return False
         if self._keypad is None:
             self._keypad = KeypadBuffer(self.dtmf_timeout_secs, self.submit_user_text)
         return self._keypad.feed(digit)
+
+    async def _stop_keypad(self) -> None:
+        self._keypad_stopped = True
+        if self._keypad is not None:
+            await self._keypad.aclose()
+            self._keypad = None
 
     async def notify(
         self,
@@ -4272,6 +4279,9 @@ class VoiceSession:
                 for task in background:
                     if not task.done():
                         task.cancel()
+                # The consumer can abandon run() without close(). Stop even a queued
+                # '#' before yielding to the reader tasks.
+                await self._stop_keypad()
                 await asyncio.gather(*background, return_exceptions=True)
                 self._mic_reader = None
 
@@ -4470,9 +4480,7 @@ class VoiceSession:
             self._merge_deferred_user_text(held)
         self._closed = True
         self._cancel_hold()
-        if self._keypad is not None:
-            # Keys still being collected were never a turn: the caller hung up first.
-            await self._keypad.aclose()
+        await self._stop_keypad()
         # Words captured while barge-in was off must survive a hang-up. The
         # carried turn will not start; the transcript is the record of them.
         self._keep_deferred_transcript()
@@ -10849,6 +10857,7 @@ class VoiceSession:
             await self._stop_session_tasks()
 
     async def _stop_session_tasks(self) -> None:
+        await self._stop_keypad()  # Startup can fail before the readers start.
         self._drop_hold()
         self._stop_event_watch()
         self._stop_end_call()
