@@ -9,27 +9,31 @@ case, so a tool is written once and works in both places.
 from __future__ import annotations
 
 import asyncio
+import time
+import uuid
 from typing import Any
 
 import structlog
 
 from ..core.voice_context import CALL_TOKEN_HEADER, CallControl
-from .config import normalize_hangup_grace_secs
+from .config import HANGUP_GRACE_MAX_SECS, normalize_hangup_grace_secs
 
 logger = structlog.get_logger("timbal.voice.remote_session")
 
 #: What the session does for an agent in another process. ``timbal.server.session_requests`` carries them out.
 REMOTE_METHODS = ("commit_hangup", "end_call", "notify", "set_language")
 
-_TIMEOUT_SECS = 10.0
-#: The goodbye plays out and the quiet window passes before it answers (``END_CALL_MAX_WAIT_SECS`` and the window).
-_HANGUP_TIMEOUT_SECS = 45.0
+#: Longer than the platform waits for the session, so that it is the one to say what went wrong.
+_TIMEOUT_SECS = 20.0
+#: The longest a request can take: a hang-up is decided once the goodbye has played (up to ``END_CALL_MAX_WAIT_SECS``)
+#: and the window has passed. It is asked for again while it is pending (``timbal.server.session_requests``).
+_MAX_SECS = HANGUP_GRACE_MAX_SECS + 45.0
 
 
-def _http_client(timeout_secs: float) -> Any:
+def _http_client() -> Any:
     import httpx
 
-    return httpx.AsyncClient(timeout=httpx.Timeout(timeout_secs, connect=5.0))
+    return httpx.AsyncClient(timeout=httpx.Timeout(_TIMEOUT_SECS, connect=5.0))
 
 
 def _endpoint(control: CallControl) -> tuple[str, dict[str, str]]:
@@ -73,18 +77,23 @@ class RemoteVoiceSession:
     def __repr__(self) -> str:
         return f"RemoteVoiceSession({self._control.url!r})"
 
-    async def _ask(self, method: str, timeout_secs: float = _TIMEOUT_SECS, **args: Any) -> Any:
+    async def _ask(self, method: str, **args: Any) -> Any:
         """Have the session do it. ``ValueError`` for an argument it refuses, ``RuntimeError`` for all else."""
         import httpx
 
         url, headers = _endpoint(self._control)
-        body = {"method": method, "args": {name: value for name, value in args.items() if value is not None}}
+        given = {name: value for name, value in args.items() if value is not None}
+        body = {"method": method, "args": {**given, "request_id": uuid.uuid4().hex}}
+        give_up = time.monotonic() + _MAX_SECS
         try:
-            async with _http_client(timeout_secs) as client:
-                response = await client.post(url, json=body, headers=headers)
+            async with _http_client() as client:
+                while time.monotonic() < give_up:
+                    result = self._read(method, await client.post(url, json=body, headers=headers))
+                    if result != {"pending": True}:
+                        return result
         except httpx.HTTPError as e:
             raise RuntimeError(f"{method}: no answer from the platform ({type(e).__name__}).") from e
-        return self._read(method, response)
+        raise RuntimeError(f"{method}: the session did not finish in time.")
 
     @staticmethod
     def _read(method: str, response: Any) -> Any:
@@ -132,7 +141,7 @@ class RemoteVoiceSession:
     async def commit_hangup(self) -> bool:
         """Hang up only if the caller wants to and stays quiet. See :meth:`VoiceSession.commit_hangup`."""
         try:
-            return bool(await self._ask("commit_hangup", _HANGUP_TIMEOUT_SECS))
+            return bool(await self._ask("commit_hangup"))
         except CallOver:
             return False
 

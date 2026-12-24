@@ -1216,8 +1216,8 @@ async def _run_livekit_session(
         if not live:
             session.playback = downlink.tracker
         session_holder["s"] = session
-        serve_session_requests(room, lambda: session_holder.get("s"), token=dial.call_control_token)
         if call_control_holder["c"] is not None:
+            serve_session_requests(room, lambda: session_holder.get("s"), token=call_control_holder["c"].token)
             session.call_control = call_control_holder["c"].outcome_control(outcome_schema)
         if session_aborted.is_set() or session.closed:
             with contextlib.suppress(BaseException):

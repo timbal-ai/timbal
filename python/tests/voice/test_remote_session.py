@@ -10,10 +10,12 @@ from typing import Any
 import httpx
 import pytest
 from timbal.core.voice_context import CALL_TOKEN_HEADER, CURRENT_VOICE_SESSION, CallControl
+from timbal.server import session_requests
 from timbal.server.session_requests import SESSION_RPC_METHOD, answer_session_request, serve_session_requests
 from timbal.state import set_run_context
 from timbal.state.context import RunContext
 from timbal.voice import RemoteVoiceSession, VoiceSession, current_voice_session, remote_session
+from timbal.voice.config import HANGUP_GRACE_MAX_SECS
 
 TOKEN = "call-token"
 CONTROL = {"url": "https://api.example.com/orgs/1/voice/calls/c1", "token": TOKEN}
@@ -65,7 +67,7 @@ def session(monkeypatch: pytest.MonkeyPatch) -> Session:
         return httpx.Response(200, json=answer)
 
     monkeypatch.setattr(
-        remote_session, "_http_client", lambda _secs: httpx.AsyncClient(transport=httpx.MockTransport(platform))
+        remote_session, "_http_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(platform))
     )
     return real
 
@@ -128,7 +130,7 @@ async def test_a_refused_hang_up_is_not_counted() -> None:
             raise ValueError(f"{grace_secs} is out of range")
 
     real = Strict()
-    request = {"token": TOKEN, "method": "end_call", "args": {"grace_secs": 60}}
+    request = {"token": TOKEN, "method": "end_call", "args": {"grace_secs": 60, "request_id": "r1"}}
     assert (await answer_session_request(real, json.dumps(request), token=TOKEN))["error"]["code"] == "invalid"
     assert not hasattr(real, "hangup_requests")
 
@@ -156,7 +158,7 @@ async def test_an_older_or_broken_platform_is_an_error(
     status: int, says: str, remote: RemoteVoiceSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transport = httpx.MockTransport(lambda _request: httpx.Response(status, text="no"))
-    monkeypatch.setattr(remote_session, "_http_client", lambda _secs: httpx.AsyncClient(transport=transport))
+    monkeypatch.setattr(remote_session, "_http_client", lambda: httpx.AsyncClient(transport=transport))
     with pytest.raises(RuntimeError, match=says):
         await remote.commit_hangup()
     remote.end_call()  # logged, not raised: nobody waits for it
@@ -169,30 +171,82 @@ def test_what_is_not_offered_says_so(remote: RemoteVoiceSession) -> None:
         remote.transcript  # noqa: B018
 
 
+@pytest.mark.parametrize("stays", [True, False])
+async def test_a_hang_up_can_take_longer_than_one_request(
+    stays: bool, session: Session, remote: RemoteVoiceSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_requests, "_HOLD_SECS", 0.01)
+    decided = asyncio.Event()
+
+    async def commit_hangup() -> bool:
+        session.asked.append(("commit_hangup", None))
+        await decided.wait()
+        session.closed = stays  # by the time it is asked for again, a call that hung up may be closed
+        return stays
+
+    session.commit_hangup = commit_hangup  # type: ignore[method-assign]
+    answer = asyncio.create_task(remote.commit_hangup())
+    await asyncio.sleep(0.1)
+    assert not answer.done()
+    decided.set()
+    assert await answer is stays
+    # Asked for many times, and it was the same hang-up.
+    assert session.asked == [("commit_hangup", None)] and session.hangup_requests == 1
+
+
+async def test_a_request_is_not_waited_for_forever(
+    session: Session, remote: RemoteVoiceSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert remote_session._MAX_SECS > VoiceSession.END_CALL_MAX_WAIT_SECS + HANGUP_GRACE_MAX_SECS + 10
+    monkeypatch.setattr(session_requests, "_HOLD_SECS", 0.01)
+    monkeypatch.setattr(remote_session, "_MAX_SECS", 0.05)
+    session.commit_hangup = asyncio.Event().wait  # type: ignore[method-assign,assignment]
+    with pytest.raises(RuntimeError, match="did not finish in time"):
+        await remote.commit_hangup()
+    for task in session._remote_requests.values():  # type: ignore[attr-defined]
+        task.cancel()
+
+
+async def test_a_request_delivered_twice_is_carried_out_once() -> None:
+    # LiveKit does it when the first answer takes 3 s. Two events would have the agent say it twice.
+    assert session_requests._HOLD_SECS < 3
+    real = Session()
+    request = {"token": TOKEN, "method": "notify", "args": {"text": "The report is ready.", "request_id": "r1"}}
+    answers = [await answer_session_request(real, json.dumps(request), token=TOKEN) for _ in range(2)]
+    assert answers == [{"result": {"id": "ev1", "key": None}}] * 2 and len(real.asked) == 1
+    request["args"]["request_id"] = "r2"  # type: ignore[index]
+    await answer_session_request(real, json.dumps(request), token=TOKEN)
+    assert len(real.asked) == 2
+
+
 def test_the_methods_are_the_sessions_own() -> None:
     for name in remote_session.REMOTE_METHODS:
         assert callable(getattr(VoiceSession, name)) and callable(getattr(RemoteVoiceSession, name))
 
 
 @pytest.mark.parametrize(
-    ("request_", "code"),
+    ("request_", "says"),
     [
-        ({"method": "end_call"}, "forbidden"),
-        ({"token": "other", "method": "end_call"}, "forbidden"),
-        ({"token": "tóken", "method": "end_call"}, "forbidden"),
-        ({"token": TOKEN, "method": "close"}, "unsupported"),
-        ({"token": TOKEN, "method": "_run_turn"}, "unsupported"),
-        ({"token": TOKEN, "method": "end_call", "args": {"grace_secs": "soon"}}, "invalid"),
-        ({"token": TOKEN, "method": "end_call", "args": {"grace_secs": True}}, "invalid"),
-        ({"token": TOKEN, "method": "notify", "args": {"text": "x", "source": "client"}}, "invalid"),
-        ({"token": TOKEN, "method": "notify", "args": ["x"]}, "invalid"),
-        ("not an object", "invalid"),
+        ({"method": "end_call"}, "not this call's token"),
+        ({"token": "other", "method": "end_call"}, "not this call's token"),
+        ({"token": "tóken", "method": "end_call"}, "not this call's token"),
+        ({"token": TOKEN, "method": "close"}, "unknown method"),
+        ({"token": TOKEN, "method": "_run_turn"}, "unknown method"),
+        ({"token": TOKEN, "method": "end_call", "args": {"grace_secs": "soon", "request_id": "r1"}}, "wrong type"),
+        ({"token": TOKEN, "method": "end_call", "args": {"grace_secs": True, "request_id": "r1"}}, "wrong type"),
+        (
+            {"token": TOKEN, "method": "notify", "args": {"text": "x", "source": "client", "request_id": "r1"}},
+            "takes no",
+        ),
+        ({"token": TOKEN, "method": "notify", "args": ["x"]}, "must be an object"),
+        ({"token": TOKEN, "method": "end_call"}, "needs a request_id"),
+        ("not an object", "not a JSON object"),
     ],
 )
-async def test_a_request_is_checked_before_the_session_sees_it(request_: Any, code: str) -> None:
+async def test_a_request_is_checked_before_the_session_sees_it(request_: Any, says: str) -> None:
     real = Session()
     answer = await answer_session_request(real, json.dumps(request_), token=TOKEN)
-    assert answer["error"]["code"] == code
+    assert says in answer["error"]["message"]
     assert real.asked == [] and not hasattr(real, "hangup_requests")
 
 
@@ -205,6 +259,6 @@ async def test_requests_arrive_by_rpc_and_need_a_token() -> None:
 
     real = Session()
     assert serve_session_requests(room, lambda: real, token=TOKEN)
-    payload = json.dumps({"token": TOKEN, "method": "set_language", "args": {"language": "gl"}})
+    payload = json.dumps({"token": TOKEN, "method": "set_language", "args": {"language": "gl", "request_id": "r1"}})
     assert json.loads(await methods[SESSION_RPC_METHOD](SimpleNamespace(payload=payload))) == {"result": True}
     assert real.asked == [("set_language", "gl")]

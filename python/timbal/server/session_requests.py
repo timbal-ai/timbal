@@ -6,6 +6,7 @@ send one, so each carries the token of the call, which only the platform and the
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 from collections.abc import Callable
@@ -17,13 +18,19 @@ logger = structlog.get_logger("timbal.server.session_requests")
 
 SESSION_RPC_METHOD = "timbal.voice.session"
 
-#: Each method's arguments and their types. All of them may be left out, except ``notify``'s text.
+#: Each method's arguments and their types. All of them may be left out, except ``notify``'s text. A request also has a
+#: ``request_id``: with the same one, it is the same request.
 _ARGUMENTS: dict[str, dict[str, tuple[type, ...]]] = {
     "commit_hangup": {},
     "end_call": {"grace_secs": (int, float)},
     "notify": {"text": (str,), "key": (str,), "announce": (str,)},
     "set_language": {"language": (str,)},
 }
+
+#: How long a request is waited for before it is answered ``{"pending": True}``, to be asked for again. LiveKit delivers
+#: an RPC a second time after 3 s without an answer, and gives up after 15 s, whatever it was asked for. A goodbye with
+#: its quiet window can take longer than that.
+_HOLD_SECS = 2.0
 
 
 def _refused(code: str, message: str) -> dict[str, Any]:
@@ -46,7 +53,11 @@ def _read(raw: Any, token: str) -> tuple[str, dict[str, Any]] | dict[str, Any]:
         return _refused("unsupported", f"unknown method {method!r}")
     if not isinstance(args, dict):
         return _refused("invalid", "args must be an object")
+    if not isinstance(args.get("request_id"), str) or not args["request_id"]:
+        return _refused("invalid", "a request needs a request_id")
     for name, value in args.items():
+        if name == "request_id":
+            continue
         types = _ARGUMENTS[method].get(name)
         if types is None:
             return _refused("invalid", f"{method} takes no {name!r}")
@@ -65,17 +76,33 @@ def _count_hangup_request(session: Any) -> None:
 
 async def answer_session_request(session: Any, raw: Any, *, token: str) -> dict[str, Any]:
     """``{"result": ...}``, or ``{"error": {"code", "message"}}`` with ``forbidden``, ``invalid``, ``unsupported``,
-    ``closed`` or ``failed``. Never raises."""
+    ``closed`` or ``failed``. Never raises.
+
+    The result is ``{"pending": True}`` while the session is still at it: the same request again waits for that one.
+    """
     request = _read(raw, token)
     if isinstance(request, dict):
         return request
     method, args = request
-    if session is None or getattr(session, "closed", False):
-        return _refused("closed", "the call has ended")
-    run = getattr(session, method, None)
-    if run is None:
-        return _refused("unsupported", f"this call's session has no {method}")
-    logger.info("voice_session_request", method=method)
+    request_id = args.pop("request_id")
+    started: dict[str, asyncio.Task[dict[str, Any]]] = {}
+    if session is not None:
+        started = session.__dict__.setdefault("_remote_requests", {})
+    task = started.get(request_id)
+    if task is None:
+        if session is None or getattr(session, "closed", False):
+            return _refused("closed", "the call has ended")
+        if getattr(session, method, None) is None:
+            return _refused("unsupported", f"this call's session has no {method}")
+        logger.info("voice_session_request", method=method)
+        task = asyncio.create_task(_carry_out(session, method, args), name=f"voice-remote-{method}")
+        started[request_id] = task
+    await asyncio.wait({task}, timeout=_HOLD_SECS)
+    return task.result() if task.done() else {"result": {"pending": True}}
+
+
+async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[str, Any]:
+    run = getattr(session, method)
     try:
         if method == "end_call":
             run(**args)

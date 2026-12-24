@@ -64,6 +64,11 @@ class LivekitCallControl:
         self._call_control_url = call_control_url or _call_control_url()
         self._call_control_token = call_control_token or _call_control_token()
 
+    @property
+    def token(self) -> str:
+        """This call's token, or ``""``: what an agent in another process shows to ask something of the call."""
+        return self._call_control_token
+
     def outcome_control(self, outcome_schema: dict[str, Any] | None) -> CallControl | None:
         """Handle for ``report_call_outcome`` when the platform asked this call for an outcome."""
         if not outcome_schema or not self._call_control_token:
