@@ -30,6 +30,7 @@ class Reply:
     speculative_run_id: str | None = None
     interrupted: bool = False
     completed: bool = False
+    returned_calls: set[str] = field(default_factory=set)
 
     text: str = ""
     prefix: str = ""  # Everything before this model step, including the separator.

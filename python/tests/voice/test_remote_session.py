@@ -33,7 +33,7 @@ from timbal.voice.openai_live import LiveSession
 
 from .test_openai_live import FakeLiveTransport
 from .test_session import MockTTS
-from .test_voice_events import _Model, _run, _session, _texts, _tool_call, _until
+from .test_voice_events import _GatedModel, _Model, _run, _session, _texts, _tool_call, _until
 
 TOKEN = "call-token"
 CONTROL = {"url": "https://api.example.com/orgs/1/voice/calls/c1", "token": TOKEN}
@@ -502,7 +502,7 @@ async def test_requests_arrive_by_rpc_and_need_a_token() -> None:
 class Line:
     """A call whose agent asks through the platform, which holds the requests until the test lets them go."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, tts: Any = None) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, tts: Any = None, model: _Model | None = None) -> None:
         self.go = asyncio.Event()
         self.answers: list[Any] = []
 
@@ -518,7 +518,7 @@ class Line:
         monkeypatch.setattr(
             remote_session, "_http_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(platform))
         )
-        model = (
+        model = model or (
             _Model(_tool_call("ask"), "How can I help?")
             if tts
             else _Model(_tool_call("ask"), "Bye!", "How can I help?")
@@ -603,6 +603,34 @@ async def test_a_job_that_asks_during_its_turn_outlives_it(monkeypatch: pytest.M
     async def drive(events: list[Any]) -> None:
         await line.says("Goodbye.")
         await _until(lambda: "Bye!" in _texts(events))
+        assert await asyncio.wait_for(jobs[0], 5) is True
+        await _until(lambda: line.session.closed)
+
+    await _run(line.session, line.stt, drive)
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+async def test_a_background_goodbye_survives_a_timeout_after_its_tool_returns(
+    monkeypatch: pytest.MonkeyPatch, delayed: bool
+) -> None:
+    model = _GatedModel(_tool_call("ask"), "Bye!", gate_at=1)
+    line, jobs = Line(monkeypatch, model=model), []
+    line.session.turn_timeout_secs = 0.4
+    line.session.hangup_grace_secs = 0.8
+
+    async def ask(remote: RemoteVoiceSession) -> None:
+        jobs.append(asyncio.create_task(remote.commit_hangup()))
+        if not delayed:
+            line.go.set()
+            await _until(lambda: line.session._hangup_commits > 0)
+
+    line.ask = ask  # type: ignore[method-assign]
+
+    async def drive(events: list[Any]) -> None:
+        await line.says("Goodbye.")
+        await asyncio.wait_for(model.entered.wait(), 5)  # Only the second model step is still running.
+        line.go.set()  # The request can reach the session on either side of the tool result.
+        await _until(lambda: any(isinstance(e, SessionError) and "timed out" in e.message for e in events))
         assert await asyncio.wait_for(jobs[0], 5) is True
         await _until(lambda: line.session.closed)
 

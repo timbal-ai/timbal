@@ -130,7 +130,7 @@ async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[st
             return {"result": applied}
         _note_hangup_asked(session, call_ids)
         if run_id is not None and (for_run := getattr(session, "_commit_hangup_for_run", None)) is not None:
-            return {"result": bool(await for_run(run_id))}
+            return {"result": bool(await for_run(run_id, str(call_ids[0]) if call_ids else None))}
         return {"result": bool(await run())}
     except (TypeError, ValueError) as e:
         return _refused("invalid", str(e))

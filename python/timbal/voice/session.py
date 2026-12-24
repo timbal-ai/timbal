@@ -2423,7 +2423,7 @@ class VoiceSession:
         self._turn_run_context: RunContext | None = None
         # Where the caller was when each of the latest runs began (see :meth:`superseded`).
         self._run_marks: dict[str, tuple[float, int] | None] = {}
-        self._remote_hangups: dict[asyncio.Task, str] = {}
+        self._remote_hangups: dict[asyncio.Task, tuple[str, str | None]] = {}
         # A store notify() made before any turn had a run to hang it on; the
         # first turn's run adopts it.
         self._unbound_store: BackgroundTaskStore | None = None
@@ -3214,22 +3214,24 @@ class VoiceSession:
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
 
-    async def _commit_hangup_for_run(self, run_id: str) -> bool:
-        """A remote farewell runs outside the turn task. Cancel it only if its own turn is aborted."""
+    async def _commit_hangup_for_run(self, run_id: str, call_id: str | None) -> bool:
+        """A remote farewell runs outside the turn task. Remember which call asked for it."""
         task = asyncio.current_task()
         assert task is not None
-        self._remote_hangups[task] = run_id
+        self._remote_hangups[task] = run_id, call_id
         try:
             return await self.commit_hangup()
         finally:
             del self._remote_hangups[task]
 
-    def _abort_turn_hangups(self) -> None:
+    def _abort_turn_hangups(self, reply: Reply) -> None:
         if (ctx := self._turn_run_context) is None:
             return
+        interrupted = self.superseded(ctx.id)
         self._run_marks[ctx.id] = None  # Also refuse a request still on its way.
-        for task, run_id in self._remote_hangups.items():
-            if run_id == ctx.id:
+        for task, (run_id, call_id) in self._remote_hangups.items():
+            # A tool that already returned left a background job. A later timeout can't cancel it.
+            if run_id == ctx.id and (interrupted or call_id not in reply.returned_calls):
                 task.cancel()
 
     async def commit_hangup(self) -> bool:
@@ -7975,7 +7977,7 @@ class VoiceSession:
             finally:
                 # An interruption can end the stream normally. Cut a remote goodbye before any timeout fallback.
                 if not reply.completed:
-                    self._abort_turn_hangups()
+                    self._abort_turn_hangups(reply)
         except asyncio.CancelledError:
             logger.debug(
                 "turn_cancelled_error",
@@ -8364,6 +8366,8 @@ class VoiceSession:
 
     def _ends_reply(self, event: OutputEvent, reply: Reply) -> bool:
         """Record a tool result. After a bridge or final goodbye, never pull another model step."""
+        if event.status.code == "success" and event.path != reply.llm_path:
+            reply.returned_calls.add(event.call_id)
         paused = event.status.code == "cancelled" and event.status.reason in _PAUSE_OUTPUT_REASONS
         tool_name = self._note_tool_output(event.path, paused=paused)
         if (

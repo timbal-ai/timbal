@@ -1420,7 +1420,7 @@ class LiveSession:
         """
         return await self._commit_hangup_for_run(None)
 
-    async def _commit_hangup_for_run(self, run_id: str | None) -> bool:
+    async def _commit_hangup_for_run(self, run_id: str | None, _call_id: str | None = None) -> bool:
         if self._closed:
             return False
         if self._end_call_task is not None and not self._end_call_task.done():
