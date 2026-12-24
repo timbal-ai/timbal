@@ -300,6 +300,8 @@ class RunContext(BaseModel):
     # Keep the platform's per-call credentials available to tools, out of dumps and repr.
     # Existing tools also read the original mapping directly.
     call_control: Any = Field(default=None, exclude=True, repr=False)
+    # Only for this turn. The receiving agent stores the notice in its memory.
+    voice_session_notice: Any = Field(default=None, exclude=True, repr=False)
 
     trigger: Any = Field(
         default=None,

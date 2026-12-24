@@ -376,13 +376,13 @@ class TestSessionKnobs:
         assert session.hangup_grace_secs == 1.5
         assert "user_number: +34600111222" in session.prompt_for_turn("Backend rules.").dynamic
 
-    async def test_notify_frame_is_answered_not_supported(self, monkeypatch):
+    async def test_notify_frame_is_taken_from_the_app_only(self, monkeypatch):
         from timbal.server.livekit_session import deliver_notify
 
         monkeypatch.setenv("OPENAI_API_KEY", "k")
         session, _ = build_voice_session(_agent(), VoiceConfig(pipeline="live"), {})
         ack = await deliver_notify(session, "report ready", "k1", source="app")
-        assert ack == {"type": "notify_ack", "key": "k1", "state": "rejected", "reason": "not_supported"}
+        assert (ack["key"], ack["state"]) == ("k1", session._events.pending_events()[0].state)
         ack = await deliver_notify(session, "report ready", "k1", source="client")
         assert ack["reason"] == "not_enabled"
 

@@ -55,7 +55,7 @@ from ..core.llm.prompt_cache import (
     system_prompt_text,
 )
 from ..core.session_scheduler import Followup, OnBusy, SessionScheduler, apply_message_options, is_parked
-from ..core.voice_context import CURRENT_VOICE_SESSION, CallControl
+from ..core.voice_context import CURRENT_VOICE_SESSION, CallControl, get_call_control
 from ..guardrails.types import GuardrailContext, GuardrailStage
 from ..state import get_run_context, set_run_context
 from ..state.background import (
@@ -169,6 +169,7 @@ from .providers import (
     TranscriptEvent,
     TTSStream,
 )
+from .remote_session import RemoteVoiceSession
 from .segments import clause_boundary_ends, sentence_boundary_ends, word_count
 from .speculative import (
     AudioHold,
@@ -587,14 +588,21 @@ def _extra_float(extra: dict, key: str, default: float | None) -> float | None:
 CallTransferOutcome = Literal["transferred", "failed", "cancelled", "closed"]
 
 
-def current_voice_session() -> VoiceSession | None:
+def current_voice_session() -> VoiceSession | RemoteVoiceSession | None:
     """The :class:`VoiceSession` running the calling code, or ``None`` outside a call.
 
     Set for everything a running session starts — its turns, the tools those
     turns call, and tasks spawned from either — so a tool can hand the live
     call to work that reports back later through :meth:`VoiceSession.notify`.
+
+    On a phone call whose audio the platform runs, the session is in another
+    process: this returns a :class:`~timbal.voice.remote_session.RemoteVoiceSession`,
+    which passes the main requests on to it.
     """
-    return _current_voice_session.get()
+    session = _current_voice_session.get()
+    if session is None and (control := get_call_control()) is not None:
+        return RemoteVoiceSession(control)
+    return session
 
 
 async def _no_audio_score() -> float | None:
@@ -2416,6 +2424,11 @@ class VoiceSession:
         self._event_task: asyncio.Task[None] | None = None
         # The in-flight turn's run, from its first event until the turn ends.
         self._turn_run_context: RunContext | None = None
+        # Where the caller was when each of the latest runs began (see :meth:`superseded`).
+        self._run_marks: dict[str, tuple[float, int]] = {}
+        # The runs among them whose turn was aborted, with the calls that had returned by then.
+        self._aborted_runs: dict[str, frozenset[str]] = {}
+        self._remote_hangups: dict[asyncio.Task, tuple[str, str | None]] = {}
         # A store notify() made before any turn had a run to hang it on; the
         # first turn's run adopts it.
         self._unbound_store: BackgroundTaskStore | None = None
@@ -2504,6 +2517,8 @@ class VoiceSession:
         # Distinct from the in-memory record_audio seam above.
         self._session_id = session_id or uuid7(as_type="hex")
         self._recorder = recorder
+        #: The caller refused to be recorded (:meth:`refuse_recording`).
+        self.recording_refused = False
         #: Wall-clock session start (set when run() begins); transcript offsets
         #: in the recording manifest and session_transcript are relative to it.
         self.started_at: float | None = None
@@ -2550,6 +2565,25 @@ class VoiceSession:
                 # failed reopen — in all cases the recorder is left as it was.
                 recorder.retarget(current.with_name(f"{value}{current.suffix}"))
         self._session_id = value
+
+    async def refuse_recording(self) -> bool:
+        """The caller does not want to be recorded: stop, and delete what was recorded so far.
+
+        True once the file is gone. Nothing is saved when the call ends either: no audio, and no transcript, which
+        travels with it. The call goes on as before, and the logs leave out what is said in it from here on. It
+        cannot be taken back; asked again, or on a call that is not recorded, it is True.
+
+        ``RuntimeError`` when the recording had already been saved, or its file could not be deleted: do not tell
+        the caller it was. Deleting is tried once more when the call ends.
+
+        What the agent's own runs, your tools and the client of the call keep is not touched.
+        """
+        from .recording import refuse
+
+        self._record_audio = False
+        self._input_audio_chunks.clear()
+        self._output_audio_chunks.clear()
+        return refuse(self)
 
     @property
     def transcript(self) -> list[TranscriptEntry]:
@@ -3227,6 +3261,24 @@ class VoiceSession:
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
 
+    async def _commit_hangup_for_run(self, run_id: str, call_id: str | None) -> bool:
+        """A remote farewell runs outside the turn task. Remember which call asked for it."""
+        task = asyncio.current_task()
+        assert task is not None
+        self._remote_hangups[task] = run_id, call_id
+        try:
+            return await self.commit_hangup()
+        finally:
+            del self._remote_hangups[task]
+
+    def _abort_turn_hangups(self, reply: Reply) -> None:
+        if (ctx := self._turn_run_context) is None:
+            return
+        self._aborted_runs[ctx.id] = frozenset(reply.returned_calls)  # Also for a request still on its way.
+        for task, (run_id, call_id) in self._remote_hangups.items():
+            if run_id == ctx.id and self.superseded(run_id, call_id):
+                task.cancel()
+
     async def commit_hangup(self) -> bool:
         """Perform the hangup only if the caller stays quiet through the grace window.
 
@@ -3743,6 +3795,8 @@ class VoiceSession:
         for provider in (self.stt, self.tts):
             if add_listener := getattr(provider, "add_usage_listener", None):
                 add_listener(self._event_queue.put_nowait)
+        # The tasks a provider starts here belong to this call, also when a transport prepares it before ``run()``.
+        token = _current_voice_session.set(self)
         try:
             await self.stt.connect(self.audio_input)
             await self.tts.connect(self.audio_output)
@@ -3751,6 +3805,8 @@ class VoiceSession:
             # coming to close it.
             await self._close_prepared_adapters()
             raise
+        finally:
+            _current_voice_session.reset(token)
         self._prepared = True
 
     async def set_language(self, language: str | None) -> bool:
@@ -6948,6 +7004,8 @@ class VoiceSession:
         self._turn_stt_latency = self._pending_stt_latency
         self._pending_stt_latency = None
         self._caller.take(segment)
+        if self._turn_run_context is not None:
+            self._mark_run(self._turn_run_context.id)  # it began before the words it answers were taken
         # The headline clocks start at confirmation, not at the eager start.
         self._turn_eou_at = time.monotonic()
         self._active_turn_user_text = final_text
@@ -7546,6 +7604,23 @@ class VoiceSession:
         context = self._session_context.copy() if self._session_context is not None else None
         return asyncio.create_task(coro, name=name, context=context)
 
+    def take_remote_turn_notice(self) -> Followup | None:
+        """Hold app notifications for a caller turn whose agent runs in another process.
+
+        A local agent drains them while assembling its memory. The media host sends the notice
+        alongside the prompt, calls started(own_turn=False) on the first event and releases it
+        on exit so a request that never reached the agent leaves the notifications pending.
+        """
+        if self._turn_is_event or self._last_run_paused():
+            return None
+        store = self._session_store()
+        if store is None:
+            return None
+        events = store.drain_events(settle=False, where=lambda event: event.source == "app")
+        if not events:
+            return None
+        return Followup(format_session_notice([], events), store, completions=[], events=events)
+
     def _session_store(self, *, create: bool = False) -> BackgroundTaskStore | None:
         """The background store of this call's conversation; made on demand with ``create``."""
         store = None
@@ -7598,12 +7673,34 @@ class VoiceSession:
         ctx = self._session_context.run(get_run_context)
         return ctx if ctx is not None and not ctx._trace else None
 
+    def _mark_run(self, run_id: str) -> None:
+        self._run_marks[run_id] = (self._caller.taken_at, self._interrupt_serial)
+        while len(self._run_marks) > 32:
+            self._aborted_runs.pop(oldest := next(iter(self._run_marks)), None)
+            del self._run_marks[oldest]
+
+    def superseded(self, run_id: str, call_id: str | None = None) -> bool:
+        """The turn of ``run_id`` was aborted, or the caller has moved on since it ran.
+
+        For a request that turn made from another process, which can arrive after it: made here, it would have been
+        cancelled with the turn, or by what the caller said since. False for a run this call does not know (yet).
+
+        ``call_id`` is the call that asks. One that had returned when its turn timed out or failed left a job of its
+        own, which goes on: only the caller supersedes it.
+        """
+        if (mark := self._run_marks.get(run_id)) is None:
+            return False
+        if mark != (self._caller.taken_at, self._interrupt_serial):
+            return True
+        return run_id in self._aborted_runs and call_id not in self._aborted_runs[run_id]
+
     def _on_turn_run_started(self, followup: Followup | None) -> None:
         """The turn's run exists: mark it the call's own, hang the call's store on it, stamp an event turn."""
         ctx = get_run_context()
         if ctx is None or not ctx._trace:
             return
         self._turn_run_context = ctx
+        self._mark_run(ctx.id)
         # Before the run resumes: its session admission check must see it as the call's own.
         self._scheduler.mark_own(ctx)
         self._scheduler.note_run(ctx.id)
@@ -7909,7 +8006,7 @@ class VoiceSession:
             # Direct ``_run_turn`` callers (and anything that did not enter
             # through ``run``) still need this session current so the
             # reply-language line and the greeting note are applied.
-            if current_voice_session() is None:
+            if _current_voice_session.get() is None:
                 voice_token = _current_voice_session.set(self)
             if speculative and self._speculative_gate is not None:
                 speculative_token = install_speculative_gate(self._speculative_gate)
@@ -7931,8 +8028,13 @@ class VoiceSession:
             )
             reply.phase = "creating_agent_generator"
             options = await self._reply_options(user_text, followup)
-            await self._stream_reply(reply, options)
-            await self._finish_reply(reply)
+            try:
+                await self._stream_reply(reply, options)
+                await self._finish_reply(reply)
+            finally:
+                # An interruption can end the stream normally. Cut a remote goodbye before any timeout fallback.
+                if not reply.completed:
+                    self._abort_turn_hangups(reply)
         except asyncio.CancelledError:
             logger.debug(
                 "turn_cancelled_error",
@@ -8321,6 +8423,8 @@ class VoiceSession:
 
     def _ends_reply(self, event: OutputEvent, reply: Reply) -> bool:
         """Record a tool result. After a bridge or final goodbye, never pull another model step."""
+        if event.status.code == "success" and event.path != reply.llm_path:
+            reply.returned_calls.add(event.call_id)
         paused = event.status.code == "cancelled" and event.status.reason in _PAUSE_OUTPUT_REASONS
         tool_name = self._note_tool_output(event.path, paused=paused)
         if (
@@ -10880,6 +10984,11 @@ class VoiceSession:
     async def _finalize_recording(self) -> None:
         """Flush the call recording and fire the on_saved hook. Never raises."""
         if self._recorder is None:
+            return
+        if self.recording_refused:
+            from .recording import discard_refused
+
+            discard_refused(self._recorder)
             return
         try:
             from .recording import build_manifest
