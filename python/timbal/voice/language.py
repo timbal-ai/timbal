@@ -63,6 +63,9 @@ _LANGUAGE_NAMES = {
     "zh": "Chinese",
 }
 
+# Values of a transcriber's ``language`` that name none: it detects the caller's itself.
+_DETECTED = frozenset({"auto", "multi"})
+
 _UNSET_REPLY_LANGUAGE = (
     "If your instructions above do not already name a single reply language, reply in the "
     "language of the user's latest substantive message. A substantive message is a complete "
@@ -126,13 +129,15 @@ def resolve_reply_language(reply_language: str | None, stt_language: str | None)
     """Tag for the reply instruction. Does not change the STT hint.
 
     Unset ``reply_language`` uses ``stt_language``, which is what
-    ``VoiceConfig.language`` has always done. ``"follow"`` uses the latest
-    substantive message even when ``stt_language`` is set. A tag pins the
-    reply to that tag alone.
+    ``VoiceConfig.language`` has always done, except for ``"multi"`` and
+    ``"auto"``: those have the transcriber detect the language and pin none.
+    ``"follow"`` uses the latest substantive message even when
+    ``stt_language`` is set. A tag pins the reply to that tag alone.
     """
     mode = parse_reply_language(reply_language)
     if mode is None:
-        return normalize_language_tag(stt_language)
+        tag = normalize_language_tag(stt_language)
+        return None if tag in _DETECTED else tag
     if mode == "follow":
         return None
     return mode

@@ -273,9 +273,11 @@ class _FakeGuard:
 class _LogRecorder:
     def __init__(self) -> None:
         self.events: list[str] = []
+        self.fields: list[tuple[str, dict[str, object]]] = []
 
     def _rec(self, event: str, **kwargs: object) -> None:
         self.events.append(event)
+        self.fields.append((event, kwargs))
 
     info = warning = error = debug = _rec
 
@@ -646,8 +648,9 @@ class TestSipRuntime:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Keys the caller presses are input for the agent; a person bridged
-        into the call is not the caller, so their keys are not."""
-        room, _guard, _log, app = driver_env
+        into the call is not the caller, so their keys are not. No key is
+        logged: it can be part of a card number or a PIN."""
+        room, _guard, log, app = driver_env
         keys: list[str] = []
         built = asyncio.Event()
 
@@ -694,6 +697,8 @@ class TestSipRuntime:
         press(SimpleNamespace(digit="7", code=7, participant=SimpleNamespace(identity="")))
         press(SimpleNamespace(digit="#", code=11, participant=SimpleNamespace(identity="+34111")))
         assert keys == ["5", "#"]
+        logged = [fields for event, fields in log.fields if event == "voice_livekit_dtmf_received"]
+        assert len(logged) == 5 and all(set(fields) == {"identity"} for fields in logged)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task

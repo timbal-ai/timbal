@@ -2697,8 +2697,16 @@ class VoiceSession:
         if self._closed or self._keypad_stopped or self.dtmf_timeout_secs is None or self.started_at is None:
             return False
         if self._keypad is None:
-            self._keypad = KeypadBuffer(self.dtmf_timeout_secs, self.submit_user_text)
+            self._keypad = KeypadBuffer(self.dtmf_timeout_secs, self._submit_keypad)
         return self._keypad.feed(digit)
+
+    async def _submit_keypad(self, text: str) -> bool:
+        # Carrier callbacks run outside the call. Its recording refusal applies even to deferred or dropped entries.
+        token = _current_voice_session.set(self)
+        try:
+            return await self.submit_user_text(text)
+        finally:
+            _current_voice_session.reset(token)
 
     async def _stop_keypad(self) -> None:
         self._keypad_stopped = True
