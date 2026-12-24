@@ -52,6 +52,7 @@ import contextlib
 import json
 import os
 import re
+import sys
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
@@ -1272,17 +1273,19 @@ class LiveSession:
         if self._closed or (self.agent is None and self.on_delegation is None):
             return False
         # The keys are the caller's words in the record, as on the cascaded pipeline:
-        # placed at this moment on the session clock, among the rows around it.
+        # placed at this moment on the session clock, among the rows around it. While a
+        # reconnect has the clock stopped, after everything this connection heard.
+        # Not sent as a caption: a late fragment of an earlier sentence revises the
+        # last caller bubble, which would then be the keys.
         now_ms = (
             int((time.monotonic() - self._generation_started_at) * 1000)
             if self._generation_started_at is not None
-            else 0
+            else sys.maxsize
         )
         began = (self._generation, now_ms)
         idx = bisect.bisect_right(self._transcript_starts, began)
         self._transcript_starts.insert(idx, began)
         self._transcript.insert(idx, TranscriptEntry(role="user", text=text))
-        await self._emit(TranscriptCommitted(text=text))
         self._taps += 1
         self._start_delegation(f"keypad_{self._taps}", None, prompt=text)
         with contextlib.suppress(Exception):

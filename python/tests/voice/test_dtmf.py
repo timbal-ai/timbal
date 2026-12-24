@@ -166,6 +166,24 @@ class TestLiveSession:
         quiet = [c["content"] for c in t.commands("session.thinking.append")]
         assert "The caller typed on the phone keypad. Keypad: 4521#" in quiet
         assert t.commands("session.commentary.append")[-1]["content"] == "Order 4521 ships today."
-        # In the record as the caller's words, as on the cascaded pipeline.
+        # In the record as the caller's words, as on the cascaded pipeline, but not
+        # as a caption: a late revision of an earlier sentence replaces the last
+        # caller bubble, which must not be the keys.
         assert [(e.role, e.text) for e in s.transcript] == [("user", "Keypad: 4521#")]
-        assert [e.text for e in events if isinstance(e, TranscriptCommitted)] == ["Keypad: 4521#"]
+        assert [e.text for e in events if isinstance(e, TranscriptCommitted)] == []
+
+    @pytest.mark.parametrize("reconnecting", [False, True])
+    async def test_the_entry_takes_its_place_in_the_transcript(self, monkeypatch, reconnecting: bool) -> None:
+        from timbal.voice.events import TranscriptEntry
+
+        s = LiveSession(FakeLiveTransport([CLOSED]), Agent(name="backend", model=TestModel(responses=["ok"])))
+        monkeypatch.setattr(s, "_start_delegation", lambda *a, **k: None)
+        monkeypatch.setattr(s, "context", AsyncMock())
+        # A caller row of this connection that began 2 s in.
+        s._transcript_starts[:] = [(0, 2000)]
+        s._transcript[:] = [TranscriptEntry(role="user", text="Hola")]
+        # Pressed 0.5 s in, before that row began; or while a reconnect stopped the clock.
+        s._generation_started_at = None if reconnecting else time.monotonic() - 0.5
+        assert await s._submit_keypad("Keypad: 1#")
+        order = [e.text for e in s.transcript]
+        assert order == (["Hola", "Keypad: 1#"] if reconnecting else ["Keypad: 1#", "Hola"])
