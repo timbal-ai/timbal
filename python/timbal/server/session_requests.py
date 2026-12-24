@@ -98,7 +98,12 @@ async def answer_session_request(session: Any, raw: Any, *, token: str) -> dict[
         task = asyncio.create_task(_carry_out(session, method, args), name=f"voice-remote-{method}")
         started[request_id] = task
     await asyncio.wait({task}, timeout=_HOLD_SECS)
-    return task.result() if task.done() else {"result": {"pending": True}}
+    if not task.done():
+        return {"result": {"pending": True}}
+    if task.cancelled():
+        # The caller spoke over the goodbye, so nobody hangs up. Anything else is only cut when the call ends.
+        return {"result": False} if method == "commit_hangup" else _refused("closed", "the call has ended")
+    return task.result()
 
 
 async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[str, Any]:

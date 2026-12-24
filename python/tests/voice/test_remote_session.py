@@ -207,6 +207,17 @@ async def test_a_request_is_not_waited_for_forever(
         task.cancel()
 
 
+async def test_a_hang_up_the_caller_cut_short_is_a_no(session: Session, remote: RemoteVoiceSession) -> None:
+    async def cut() -> bool:
+        raise asyncio.CancelledError  # as `commit_hangup` does when the caller speaks over its goodbye
+
+    session.commit_hangup = cut  # type: ignore[method-assign]
+    assert await remote.commit_hangup() is False
+    session.set_language = lambda _language: cut()  # type: ignore[method-assign,assignment]
+    with pytest.raises(RuntimeError, match="The call has ended"):
+        await remote.set_language("ca")
+
+
 async def test_a_request_delivered_twice_is_carried_out_once() -> None:
     # LiveKit does it when the first answer takes 3 s. Two events would have the agent say it twice.
     assert session_requests._HOLD_SECS < 3
