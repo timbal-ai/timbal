@@ -238,6 +238,56 @@ agent = Agent(
 )
 ```
 
+### Factorial HR
+
+46 tools for the [public API](https://apidoc.factorialhr.com) of Factorial, version `2026-10-01`. They import from `timbal.tools`.
+
+| | Read | Change |
+|---|---|---|
+| Company and people | `FactorialGetAccount`, `FactorialListEmployees`, `FactorialGetEmployee`, `FactorialListContracts`, `FactorialListTeams`, `FactorialListLocations`, `FactorialListLegalEntities`, `FactorialListJobs` | `FactorialCreateEmployee`, `FactorialUpdateEmployee` |
+| Time off | `FactorialListLeaves`, `FactorialGetLeaveBalances`, `FactorialListLeaveTypes`, `FactorialListHolidays` | `FactorialCreateLeave`, `FactorialUpdateLeave`, `FactorialDeleteLeave`, `FactorialApproveLeave`, `FactorialRejectLeave` |
+| Attendance | `FactorialListShifts`, `FactorialListOpenShifts`, `FactorialListWorkedTime`, `FactorialListExpectedTime`, `FactorialListPlannedShifts` | `FactorialClock`, `FactorialCreateShift`, `FactorialUpdateShift`, `FactorialDeleteShift` |
+| Documents | `FactorialListDocuments`, `FactorialListDocumentFolders`, `FactorialDownloadDocument` | `FactorialUploadDocument` |
+| Expenses | `FactorialListExpenses`, `FactorialGetExpense` | `FactorialMarkExpensesPaid` |
+| Tasks | `FactorialListTasks` | `FactorialCreateTask`, `FactorialUpdateTask` |
+| Recruiting | `FactorialListJobPostings`, `FactorialListCandidates`, `FactorialListApplications`, `FactorialListApplicationPhases`, `FactorialListRejectionReasons` | `FactorialCreateApplication`, `FactorialMoveApplication`, `FactorialSetApplicationQualified` |
+
+Give an agent only the ones its job needs.
+
+```python
+from timbal import Agent
+from timbal.tools import FactorialApproveLeave, FactorialGetLeaveBalances, FactorialListLeaves
+
+agent = Agent(
+    name="time_off_agent",
+    model="openai/gpt-6.1-terra",
+    tools=[
+        FactorialListLeaves(),
+        FactorialGetLeaveBalances(),
+        FactorialApproveLeave(requires_approval=True),
+    ],
+)
+```
+
+The login resolves tool field → `Integration("factorial")` → env. The environment is not read when there is an integration.
+
+- **API key**: `api_key` or `FACTORIAL_API_KEY`.
+- **OAuth token**: `token` or `FACTORIAL_TOKEN`. It lasts an hour. To renew it without the platform, set `refresh_token`, `client_id` and `client_secret` (env `FACTORIAL_REFRESH_TOKEN`, `FACTORIAL_CLIENT_ID` and `FACTORIAL_CLIENT_SECRET`). Each renewal replaces the refresh token, so point `token_file` (env `FACTORIAL_TOKEN_FILE`) at a file that keeps the newest one.
+- **Demo companies**: `environment="demo"` or `FACTORIAL_ENVIRONMENT=demo`.
+
+<Warning>
+An API key reaches everything in the company, salaries and medical leaves included, and Factorial cannot narrow it. Prefer OAuth when the agent serves employees: a user token sees only what its scopes and that employee's permissions allow. Put the tools that change data behind `requires_approval`. See [Approval gates](/human-in-the-loop/approval-gates).
+</Warning>
+
+- **Scopes**: `read`, plus `write` for changes, and one for each area: `employees`, `contracts`, `company_locations`, `company_legal_entities`, `job_catalog`, `time_off`, `company_holidays`, `time_tracking`, `shift_management`, `documents`, `expenses`, `tasks` and `recruitment`.
+- **Sensitive data**, such as the salary, bank account, national id and home address, is left out. Build `FactorialGetEmployee` or `FactorialListContracts` with `include_sensitive=True` to return it.
+- **Lists** return `items`, `count`, `total`, `has_more` and `next_cursor`, oldest first.
+- **Amounts** are in cents, as the names of their fields say.
+- **Clocking**: `FactorialClock` uses the time now at the employee's workplace. When the workplace has no time zone it asks for `at`.
+- **Changes** are never sent twice. When the connection fails halfway the error says the change may have been made, so read the record before trying again.
+
+Terminating and inviting employees, changing salaries or bank details, editing the roster, payroll, performance and training are not covered. Factorial also has an [official MCP server](https://apidoc.factorialhr.com/docs/mcp-server) where each employee signs in and handles their own time off, clock and tasks.
+
 ### SAP
 
 Connect workflows and agents to HANA Cloud, published application APIs, CDS, SAP-managed agents and deterministic GUI scripts. [SAP framework tools](/agents/sap)
