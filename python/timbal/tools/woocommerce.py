@@ -1077,8 +1077,10 @@ def _new_quantities(order: dict[str, Any], changes: list[WooCommerceQuantityChan
 
 
 class _Refunded(NamedTuple):
-    quantity: int
-    amount: Decimal
+    quantity: int = 0
+    amount: Decimal = Decimal(0)
+    taxes: dict[str, Decimal] = {}
+    """By the id of the rate."""
 
 
 def _refunded_lines(refunds: list[dict[str, Any]]) -> dict[int, _Refunded]:
@@ -1088,9 +1090,13 @@ def _refunded_lines(refunds: list[dict[str, Any]]) -> dict[int, _Refunded]:
         for line in (line for name in _ORDER_LINES for line in refund.get(name) or []):
             ids = [meta.get("value") for meta in line.get("meta_data") or [] if meta.get("key") == "_refunded_item_id"]
             if ids and str(ids[0]).isdigit():
-                before = done.get(int(ids[0]), _Refunded(0, Decimal(0)))
+                before = done.get(int(ids[0]), _Refunded())
                 quantity, amount = abs(line.get("quantity") or 0), abs(Decimal(str(line.get("total") or 0)))
-                done[int(ids[0])] = _Refunded(before.quantity + quantity, before.amount + amount)
+                taxes = dict(before.taxes)
+                for tax in line.get("taxes") or []:
+                    rate = str(tax.get("id"))
+                    taxes[rate] = taxes.get(rate, Decimal(0)) + abs(Decimal(str(tax.get("total") or 0)))
+                done[int(ids[0])] = _Refunded(before.quantity + quantity, before.amount + amount, taxes)
     return done
 
 
@@ -1116,7 +1122,7 @@ def _refund_lines(
         if item.item_id in {part["id"] for part in refund}:
             raise ValueError(f"Line {item.item_id} is twice in items.")
         whole = Decimal(str(line.get("total") or 0))
-        before = done.get(item.item_id, _Refunded(0, Decimal(0)))
+        before = done.get(item.item_id, _Refunded())
         left = whole - before.amount
         amount = Decimal(str(item.amount)) if item.amount is not None else None
         body: dict[str, Any] = {"id": item.item_id}
@@ -1136,10 +1142,12 @@ def _refund_lines(
         amount = left if amount is None else amount
         if amount < 0 or amount > left:
             raise ValueError(f"Only {left} without tax is left to refund of line {item.item_id}.")
-        taxes = [
-            {"id": tax.get("id"), "refund_total": rounded(Decimal(str(tax.get("total") or 0)) * amount / whole)}
-            for tax in (line.get("taxes") or [] if whole else [])
-        ]
+        taxes = []
+        for tax in line.get("taxes") or [] if whole else []:
+            charged = Decimal(str(tax.get("total") or 0))
+            # The shop does not check it: it would record more tax returned than the customer paid.
+            tax_left = max(charged - before.taxes.get(str(tax.get("id")), Decimal(0)), Decimal(0))
+            taxes.append({"id": tax.get("id"), "refund_total": rounded(min(charged * amount / whole, tax_left))})
         total += amount + sum((tax["refund_total"] for tax in taxes), Decimal(0))
         body["refund_total"] = float(amount)
         body["refund_tax"] = [{"id": tax["id"], "refund_total": float(tax["refund_total"])} for tax in taxes]

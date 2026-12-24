@@ -1526,6 +1526,30 @@ class TestRefund:
         assert shop.calls[1] == "GET wc/v3/orders/727/refunds"
         assert shop.sent()["line_items"][0]["refund_total"] == 6.67
 
+    @pytest.mark.parametrize(
+        ("returned", "item", "tax", "amount"),
+        [
+            ("-0.23", {"quantity": 1}, 0.22, 3.22),
+            ("-0.45", {"quantity": 1}, 0.0, 3),
+            ("-0.40", {"amount": 1}, 0.05, 1.05),
+            ("", {"quantity": 1}, 0.23, 3.23),
+        ],
+        ids=["the cent it was rounded up by", "all of it", "most of it", "none"],
+    )
+    async def test_tax_already_returned_is_not_returned_again(
+        self, shop: Shop, returned: str, item: dict[str, int], tax: float, amount: float
+    ) -> None:
+        # Line 315 is 2 units for 6.00 and 0.45 of tax. One went back for 3.00.
+        [done] = EARLIER["line_items"]
+        earlier = {**done, "taxes": [{"id": 75, "total": returned, "subtotal": returned}]}
+        shop.answers(
+            ok({**ORDER, "refunds": [{"id": 725, "total": "-3.00"}]}),
+            ok([{"line_items": [earlier]}]),
+            ok(REFUNDED, status=201),
+        )
+        await call(wc.WooCommerceRefundOrder(), order_id=727, amount=amount, items=[{"item_id": 315, **item}])
+        assert shop.sent()["line_items"][0]["refund_tax"] == [{"id": 75, "refund_total": tax}]
+
     async def test_currencies_without_cents(self, shop: Shop) -> None:
         line = {**ORDER["line_items"][0], "quantity": 3, "total": "1000", "taxes": [{"id": 75, "total": "100"}]}
         order = {**ORDER, "total": "1100", "line_items": [line], "shipping_lines": []}
