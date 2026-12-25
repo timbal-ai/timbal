@@ -479,6 +479,7 @@ class File(io.IOBase):
         *,
         extension: str | None = None,
         name: str | None = None,
+        _from_history: bool = False,
     ) -> None:
         # Guard: __new__ returned an existing File, already initialized
         try:
@@ -512,22 +513,12 @@ class File(io.IOBase):
         if not isinstance(source, str):
             raise ValueError("File must be a string, path, or file-like object.")
 
-        if _is_local_path(source):
+        parsed_url = None if _is_local_path(source) else urlparse(source)
+        if parsed_url is None or not parsed_url.scheme:
             path = Path(source).expanduser().resolve()
-            if not path.exists() or not path.is_file():
-                raise ValueError("Invalid file path.")
-            self._setup(
-                source, "local_path", path.suffix,
-                fetcher=lambda: self._fetch_local_file(path=path),
-            )
-            return
-
-        parsed_url = urlparse(source)
-
-        # Local path
-        if parsed_url.scheme == "":
-            path = Path(source).expanduser().resolve()
-            if not path.exists() or not path.is_file():
+            # A saved reference can outlive its file. Check it at request time, after history
+            # has been restored, so an unavailable attachment doesn't erase the conversation.
+            if not path.is_file() and (not _from_history or path.exists()):
                 raise ValueError("Invalid file path.")
             self._setup(
                 source, "local_path", path.suffix,
@@ -761,6 +752,9 @@ class File(io.IOBase):
         if object.__getattribute__(self, "__fileobj__") is not None:
             return
         if self.__source_scheme__ != "url":
+            # In-memory histories reuse the File. On an explicit load, a missing path may exist again.
+            if self.__source_scheme__ == "local_path" and isinstance(self.__fetch_error__, FileNotFoundError):
+                object.__setattr__(self, "__fetch_error__", None)
             # Local/bytes/data_url — trigger existing sync fetcher (cheap, no network I/O)
             _ = self.__wrapped__
             return

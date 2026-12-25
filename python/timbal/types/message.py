@@ -400,7 +400,13 @@ class Message:
         )
 
     @classmethod
-    def validate(cls, value: ValidatorFunctionWrapHandler, _info: dict | ValidationInfo | None = None) -> "Message":
+    def validate(
+        cls,
+        value: ValidatorFunctionWrapHandler,
+        _info: dict | ValidationInfo | None = None,
+        *,
+        from_history: bool = False,
+    ) -> "Message":
         """Validate and convert inputs into a Message instance."""
         # Don't recurse if we're already dealing with a Message instance
         if isinstance(value, Message):
@@ -417,7 +423,7 @@ class Message:
                 metadata = value.get("metadata", None)
                 if not isinstance(content, list):
                     content = [content]
-                content = [content_factory(item) for item in content]
+                content = [content_factory(item, from_history=from_history) for item in content]
                 if metadata is not None and not isinstance(metadata, dict):
                     metadata = None
                 return cls(role=role, content=content, stop_reason=stop_reason, metadata=metadata)

@@ -6,6 +6,7 @@ import os
 import re
 from datetime import timedelta
 
+import httpx
 import pytest
 from timbal.core.agent import Agent
 from timbal.core.attachment_limit import (
@@ -292,3 +293,127 @@ class TestAgentAttachmentLimit:
         await agent(prompt=Message(role="user", content=[TextContent(text="x"), item])).collect()
         assert isinstance(seen[0][-1].content[1], FileContent)
         assert agent._read_offloaded is None
+
+
+class TestHistoricalAttachments:
+    @pytest.fixture
+    def requests(self, monkeypatch):
+        """Use the real router and replace the provider call after file loading."""
+        seen = []
+        model = TestModel(responses=["ok"])
+
+        def prepare(*, messages, **_kwargs):
+            seen.append(messages)
+            return lambda: model.stream(messages=messages), "mock"
+
+        monkeypatch.setattr("timbal.core.llm.router._resolve_client", lambda *_args: (None, None))
+        monkeypatch.setattr("timbal.core.llm.router.prepare_responses_request", prepare)
+        monkeypatch.setattr("timbal.core.llm.router.prepare_chat_completions_request", prepare)
+        return seen
+
+    @pytest.mark.parametrize("limit", [None, 10_000])
+    @pytest.mark.parametrize("status", [404, 410])
+    async def test_only_the_request_loses_a_missing_attachment(self, monkeypatch, requests, limit, status):
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+
+        url = "https://timbalusercontent.com/tmp/doc.txt?secret=hidden"
+        missing = FileContent(file=File(url))
+        other = FileContent(file=File(b"other", extension=".txt"))
+        first = Agent(name="chat", model=TestModel(responses=["ok"]))
+        parent = await first(prompt=_user(TextContent(text="old"), missing, other)).collect()
+        assert parent.status.code == "success", parent.error
+
+        agent = Agent(name="chat", model="openai/gpt-4o", attachment_limit=limit)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _req: httpx.Response(status, content=b"ok"))
+        ) as client:
+            monkeypatch.setattr("timbal.core.llm.clients._get_file_client", lambda: client)
+            turn = await agent(prompt="unrelated", parent_id=parent.run_id).collect()
+            assert turn.status.code == "success", turn.error
+            text, notice, sibling = requests[0][0].content
+            assert text.text == "old" and sibling is other
+            assert isinstance(notice, TextContent) and "unavailable" in notice.text
+            assert "hidden" not in notice.text
+            assert requests[0][-1].collect_text() == "unrelated"
+            saved = InMemoryTracingProvider._storage[turn.run_id].get_path("chat")[0]
+            assert saved.memory[0].content[1] is missing
+            assert saved.model_dump()["memory"][0]["content"][1]["file"] == url
+
+            status = 200
+            again = await agent(prompt="try again", parent_id=turn.run_id).collect()
+            assert again.status.code == "success", again.error
+            assert requests[-1][0].content[1].file.read() == b"ok"
+
+    @pytest.mark.parametrize("limit", [None, 10_000])
+    @pytest.mark.parametrize("status", [403, 408, 429, 503])
+    async def test_other_failures_still_raise(self, monkeypatch, requests, limit, status):
+        agent = Agent(name="chat", model=TestModel(responses=["ok"]))
+        parent = await agent(prompt=_user(FileContent(file=File("https://example.test/old.txt")))).collect()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: httpx.Response(status))) as client:
+            monkeypatch.setattr("timbal.core.llm.clients._get_file_client", lambda: client)
+            after = Agent(name="chat", model="openai/gpt-4o", attachment_limit=limit)
+            result = await after(prompt="next", parent_id=parent.run_id).collect()
+            assert result.status.code == "error" and str(status) in str(result.error)
+            assert not requests
+
+    @pytest.mark.parametrize("limit", [None, 10_000])
+    async def test_missing_current_file_still_raises_with_a_parent(self, monkeypatch, requests, limit):
+        file = File("https://example.test/gone.txt")
+        before = Agent(name="chat", model=TestModel(responses=["ok"]))
+        parent = await before(prompt=_user(FileContent(file=file))).collect()
+        agent = Agent(name="chat", model="openai/gpt-4o", attachment_limit=limit)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: httpx.Response(404))) as client:
+            monkeypatch.setattr("timbal.core.llm.clients._get_file_client", lambda: client)
+            prompt = _user(TextContent(text=""), FileContent(file=file))
+            result = await agent(prompt=prompt, parent_id=parent.run_id).collect()
+            assert result.status.code == "error" and "404" in str(result.error)
+            assert not requests
+
+    async def test_missing_attachment_is_fetched_once_across_tool_steps(self, monkeypatch):
+        agent = Agent(name="chat", model=TestModel(responses=["ok"]))
+        parent = await agent(prompt=_user(FileContent(file=File("https://example.test/old.txt")))).collect()
+        calls = []
+
+        def download(request):
+            calls.append(request)
+            return httpx.Response(404)
+
+        def lookup() -> str:
+            return "result"
+
+        def reply(messages):
+            assert "unavailable" in messages[0].collect_text()
+            if messages[-1].role == "tool":
+                return "done"
+            return Message(
+                role="assistant", content=[ToolUseContent(id="1", name="lookup", input={})], stop_reason="tool_use"
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(download)) as client:
+            monkeypatch.setattr("timbal.core.llm.clients._get_file_client", lambda: client)
+            after = Agent(name="chat", model=TestModel(handler=reply), tools=[lookup], attachment_limit=10_000)
+            result = await after(prompt="next", parent_id=parent.run_id).collect()
+            assert result.status.code == "success", result.error
+            assert len(calls) == 1
+
+    @pytest.mark.parametrize("saved", [True, False], ids=["jsonl", "memory"])
+    async def test_missing_local_file_from_a_saved_trace(self, tmp_path, requests, saved):
+        from timbal.state.tracing.providers import InMemoryTracingProvider, JsonlTracingProvider
+
+        provider = JsonlTracingProvider.configured(path=tmp_path / "runs.jsonl") if saved else InMemoryTracingProvider
+        item = _file(tmp_path, "upload.txt", "original")
+        first = Agent(name="chat", model=TestModel(responses=["ok"]), tracing_provider=provider)
+        parent = await first(prompt=_user(item)).collect()
+        assert parent.status.code == "success", parent.error
+        path = tmp_path / "upload.txt"
+        path.unlink()
+        with pytest.raises(ValueError):
+            File(path)
+        agent = Agent(name="chat", model="openai/gpt-4o", tracing_provider=provider)
+        turn = await agent(prompt="unrelated", parent_id=parent.run_id).collect()
+        assert turn.status.code == "success", turn.error
+        assert "unavailable" in requests[0][0].collect_text()
+        path.write_text("available")
+        again = await agent(prompt="again", parent_id=turn.run_id).collect()
+        assert again.status.code == "success", again.error
+        assert requests[-1][0].content[0].file.read() == b"available"

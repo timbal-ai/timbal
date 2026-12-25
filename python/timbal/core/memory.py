@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from ..errors import PauseRequired, Suspend
+from ..types.content import FileContent
 from ..types.message import Message
 from ..utils.serialization import _same_dump, invalidate_message_dump_caches
 from . import background_compaction, resume
@@ -46,7 +47,7 @@ def turn_messages(span_input: Any) -> list[Message] | None:
 
 def stored_memory(span: Span, measure: bool) -> tuple[list[Message], Span, dict | None]:
     """Take a fresh list and token boundary so repairs never change a sibling's starting point."""
-    memory = [m if isinstance(m, Message) else Message.validate(m) for m in span.memory]
+    memory = [m if isinstance(m, Message) else Message.validate(m, from_history=True) for m in span.memory]
     measurement = None
     if measure:
         stored = (span.metadata or {}).get("context_measurement")
@@ -164,16 +165,18 @@ async def assemble_history(
     for msg in memory + tail:
         cleaned = msg.without_empty_text_blocks()
         if cleaned is not None:
+            if editable:
+                cleaned = background_compaction.isolated_history(cleaned)
             if deferred is not None:
-                if editable:
-                    cleaned = background_compaction.isolated_history(cleaned)
                 deferred.track(msg, cleaned)
+            # Only the parent can supply historical files. A new prompt can even reuse the same URL.
+            for part in cleaned.content:
+                if isinstance(part, FileContent) and (not tail or msg is not tail[0]):
+                    ctx.__dict__.setdefault("_history_files", {})[cleaned, part.file] = None
             merged.append(cleaned)
         elif len(merged) < covered:
             covered -= 1
 
-    if editable and deferred is None:
-        merged = [background_compaction.isolated_history(m) for m in merged]
     span.memory = merged
     original = None
     try:
