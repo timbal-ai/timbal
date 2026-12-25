@@ -1892,6 +1892,21 @@ class TestHangupFillerAndRearm:
         await asyncio.wait_for(call, timeout=5.0)
         assert tts.synthesized_texts == ["Claro.", expected]
 
+    async def test_a_goodbye_the_caller_takes_back_is_one_line(self) -> None:
+        async def hang_up() -> bool:
+            return await current_voice_session().commit_hangup()
+
+        session, stt, tts = _session(_Model(_tool_call("hang_up"), "Go on."), tools=[hang_up], hangup_grace_secs=0.5)
+        call = await _call(session, [])
+        await stt.inject(TranscriptEvent(type="committed", text="No, that's all, thanks. Bye."))
+        await _until(lambda: tts.synthesized_texts == ["Goodbye."])
+        await asyncio.sleep(0.1)
+        await stt.inject(TranscriptEvent(type="committed", text="Wait, I have another question."))
+        await _until(lambda: "Go on." in tts.synthesized_texts and _turn_over(session))
+        assert [e.text for e in session.transcript].count("Goodbye.") == 1
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=5.0)
+
     async def test_hangup_stops_a_filler_beat_already_waiting(self, monkeypatch) -> None:
         session, _, _ = _session(_Model(), tracker=FakePlaybackTracker(), tool_beat_secs=5.0, hangup_grace_secs=0.05)
         waiting = asyncio.Event()

@@ -51,6 +51,11 @@ class KeypadBuffer:
         """Digits pressed and not yet handed on."""
         return self._digits
 
+    @property
+    def active(self) -> bool:
+        """The caller is in the middle of an entry, or it is on its way to the agent."""
+        return bool(self._digits or self._tasks)
+
     def feed(self, digit: str) -> bool:
         """Add one key. Returns whether it was taken."""
         key = (digit or "").strip().upper()

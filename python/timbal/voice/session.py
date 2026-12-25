@@ -200,6 +200,7 @@ from .turn_detection import (
     _ends_unfinished,
     _is_pure_backchannel,
     _is_same_user_utterance_refinement,
+    _join_held,
     _likely_stt_echo,
     _normalize_spoken,
     ends_with_question,
@@ -2666,9 +2667,16 @@ class VoiceSession:
         answer = getattr(self.agent, "answer_interaction", None)
         if callable(answer) and interaction_id:
             answer(interaction_id=interaction_id, value=text, run_id=run_id)
+        return await self._start_typed_turn(text)
+
+    async def _start_typed_turn(self, text: str, *, finishes_held: bool = False) -> bool:
+        """``finishes_held``: a sentence the caller left open ("my order number is") is the start of this turn."""
         async with self._user_turn_lock:
             if self._closed:
                 return False
+            segment = ""
+            if finishes_held and self._caller.held_text:
+                text, segment = _join_held(self._caller.held_text, text), self._caller.held_segment
             # Same disarm as a real STT accept — a pending HOLD expiry would
             # otherwise interrupt() this tap and start a turn on leftover speech.
             self._drop_hold()
@@ -2683,7 +2691,7 @@ class VoiceSession:
                 if self._closed:
                     return False
                 self._cancel_turn.clear()
-                await self._begin_user_turn(text, replace_user_entry=False)
+                await self._begin_user_turn(text, replace_user_entry=False, segment=segment)
             return True
 
     def submit_dtmf(self, digit: str) -> bool:
@@ -2704,9 +2712,14 @@ class VoiceSession:
         # Carrier callbacks run outside the call. Its recording refusal applies even to deferred or dropped entries.
         token = _current_voice_session.set(self)
         try:
-            return await self.submit_user_text(text)
+            return await self._start_typed_turn(text, finishes_held=True)
         finally:
             _current_voice_session.reset(token)
+
+    def _caller_typing(self) -> bool:
+        """The caller is in the middle of a keypad entry, which counts as speaking: nothing talks over it, a held
+        sentence waits for it, and the line stays up."""
+        return self._keypad is not None and self._keypad.active
 
     async def _stop_keypad(self) -> None:
         self._keypad_stopped = True
@@ -3244,6 +3257,8 @@ class VoiceSession:
         retract: it is the caller answering the farewell, not taking it back.
         "Wait" and any other request still are.
         """
+        if self._caller_typing():
+            return True
         text = self._hangup_intrusion_text(commit_at)
         if text is None:
             return False
@@ -3531,7 +3546,7 @@ class VoiceSession:
         return self._caller.held_text is not None or self._commits_in_flight > 0
 
     def _end_call_busy(self, commit_at: float) -> bool:
-        if self._end_call_output_busy():
+        if self._end_call_output_busy() or self._caller_typing():
             return True
         now = time.monotonic()
         partial = (self._caller.partial_text or "").strip()
@@ -3613,8 +3628,8 @@ class VoiceSession:
         return " ".join(part for part in parts if part)
 
     def _hangup_grace_transcript(self, commit_at: float, *, since: float) -> bool:
-        """A commit or non-echo partial after ``since``. Not a phrase list."""
-        if self._caller.settled_at > commit_at:
+        """A commit, a keypad entry or a non-echo partial after ``since``. Not a phrase list."""
+        if self._caller.settled_at > commit_at or self._caller_typing():
             return True
         anchor = max(commit_at, self._caller.arrived_at, since)
         text = self._caller.partial_text.strip()
@@ -6072,6 +6087,9 @@ class VoiceSession:
                             timeout_secs=timeout_secs,
                             silence_secs=round(self._silence_since_speech(), 3),
                         )
+                    if self._caller_typing():
+                        remaining = 0.1  # the entry finishes this sentence, and takes it
+                        continue
                     if entity_hold:
                         since_entity_partial = time.monotonic() - self._caller.partial_at
                         partial = self._caller.partial_text
@@ -7945,6 +7963,8 @@ class VoiceSession:
             return "audio_playing"
         if self._caller.held_text is not None:
             return "user_holding"
+        if self._caller_typing():
+            return "user_typing"
         now = time.monotonic()
         if self._caller.pending_partial and now - self._caller.partial_at < self.EVENT_TURN_STRANDED_PARTIAL_SECS:
             return "user_speaking"
@@ -9525,7 +9545,7 @@ class VoiceSession:
             return True  # opener still pending (delay_ms / after_user_silence window)
         if self._caller.held_text is not None:
             return True  # a commit is being held for the user to finish
-        if self._caller.pending_partial:
+        if self._caller.pending_partial or self._caller_typing():
             return True  # the user is mid-utterance
         return self.playback.is_playing or self._greeting_pending_bytes() > 0
 
@@ -10809,7 +10829,10 @@ class VoiceSession:
             **_trace_debug_fields(),
         )
 
-        if replace_last and self._transcript and self._transcript[-1].role == "assistant":
+        last = self._transcript[-1] if self._transcript else None
+        # The goodbye the session said itself is already a line of its own.
+        said_itself = last is not None and bool(last.text) and last.text == self._hangup_farewell_text
+        if last is not None and last.role == "assistant" and (replace_last or said_itself):
             self._transcript.pop()
         if heard_text:
             entry = TranscriptEntry(role="assistant", text=heard_text)

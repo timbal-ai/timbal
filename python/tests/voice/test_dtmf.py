@@ -12,18 +12,24 @@ from timbal import Agent
 from timbal.core.test_model import TestModel
 from timbal.state import get_run_context
 from timbal.voice import (
+    CommitAction,
+    CommitDecision,
     DelegationResult,
     LiveSession,
     SessionStarted,
     TranscriptCommitted,
+    TranscriptEvent,
+    UserIdleConfig,
     VoiceSession,
+    current_voice_session,
 )
 from timbal.voice.config import VoiceConfig
 from timbal.voice.dtmf import DEFAULT_DTMF_TIMEOUT_SECS, MAX_KEYPAD_DIGITS, KeypadBuffer
+from timbal.voice.turn_detection import PartialDecision, TurnDetector
 
-from .test_openai_live import CLOSED, FakeLiveTransport, _collect, _mic, _ReleasingTransport, delegation, user
+from .test_openai_live import CLOSED, FakeLiveTransport, _collect, _mic, _ReleasingTransport, agent_tx, delegation, user
 from .test_session import DelayedMockSTT, MockSTT, MockTTS
-from .test_voice_events import _tool_call
+from .test_voice_events import _Model, _run, _session, _tool_call, _until
 
 
 def _collector() -> tuple[list[str], KeypadBuffer]:
@@ -139,10 +145,10 @@ class TestVoiceSession:
     async def test_keys_become_one_caller_turn(self) -> None:
         session = _voice_session(dtmf_timeout_secs=0.05)
         session.started_at = time.time()
-        session.submit_user_text = AsyncMock(return_value=True)
+        session._start_typed_turn = AsyncMock(return_value=True)
         assert session.submit_dtmf("4") and session.submit_dtmf("5")
         await asyncio.sleep(0.1)
-        session.submit_user_text.assert_awaited_once_with("Keypad: 45")
+        session._start_typed_turn.assert_awaited_once_with("Keypad: 45", finishes_held=True)
 
     async def test_not_before_the_call_starts_nor_when_turned_off(self) -> None:
         session = _voice_session(dtmf_timeout_secs=0.05)
@@ -154,18 +160,18 @@ class TestVoiceSession:
     async def test_a_hang_up_drops_keys_still_being_collected(self) -> None:
         session = _voice_session(dtmf_timeout_secs=0.05)
         session.started_at = time.time()
-        session.submit_user_text = AsyncMock(return_value=True)
+        session._start_typed_turn = AsyncMock(return_value=True)
         session.submit_dtmf("9")
         await session.close()
         await asyncio.sleep(0.1)
-        session.submit_user_text.assert_not_awaited()
+        session._start_typed_turn.assert_not_awaited()
         assert not session.submit_dtmf("1")
 
     @pytest.mark.parametrize("digit", ["1", "#", None])
     async def test_stopping_the_event_stream_stops_keypad_input(self, digit: str | None) -> None:
         session = _voice_session(dtmf_timeout_secs=0.05)
         session.stt = DelayedMockSTT()
-        session.submit_user_text = AsyncMock(return_value=True)
+        session._start_typed_turn = AsyncMock(return_value=True)
         stream = session.run(_mic())
         while not isinstance(await anext(stream), SessionStarted):
             pass
@@ -173,8 +179,120 @@ class TestVoiceSession:
             assert session.submit_dtmf(digit)
         await stream.aclose()
         await asyncio.sleep(0.1)
-        session.submit_user_text.assert_not_awaited()
+        session._start_typed_turn.assert_not_awaited()
         assert not session.submit_dtmf("2")
+
+
+class _Holds(TurnDetector):
+    """Holds a sentence that ends in "is", as a detector does with one left open."""
+
+    async def on_partial(self, text, state):  # noqa: ARG002
+        return PartialDecision.IGNORE
+
+    async def on_committed(self, text, state):  # noqa: ARG002
+        if text.endswith("is"):
+            return CommitDecision(action=CommitAction.HOLD, text=text, reason="open", hold_timeout_secs=0.3)
+        return CommitDecision(action=CommitAction.NEW_TURN, text=text, reason="new")
+
+
+async def _press(session: VoiceSession | LiveSession, keys: str, every: float) -> None:
+    for key in keys:
+        assert session.submit_dtmf(key)
+        await asyncio.sleep(every)
+
+
+class TestTypingCountsAsSpeaking:
+    """A caller in the middle of an entry is not silent: they are reading a number off a card."""
+
+    async def test_no_silence_prompt_over_it(self) -> None:
+        idle = UserIdleConfig(timeout_secs=0.5, text="Are you still there?", hangup_after_secs=0.7)
+        session, stt, tts = _session(_Model("Found it."), user_idle=idle, dtmf_timeout_secs=0.4)
+
+        async def drive(_events: list) -> None:
+            await _press(session, "123456", 0.25)
+            await _until(lambda: tts.synthesized_texts)
+
+        await _run(session, stt, drive)
+        assert tts.synthesized_texts[0] == "Found it."
+
+    async def test_a_notice_waits_for_the_entry(self) -> None:
+        session, stt, _ = _session(_Model("one", "two"), dtmf_timeout_secs=0.6)
+
+        async def drive(_events: list) -> None:
+            await _press(session, "12", 0.1)
+            await session.notify("The report is ready.")
+            await _press(session, "345", 0.4)
+            await _until(lambda: len(session.transcript) >= 2)
+
+        await _run(session, stt, drive)
+        assert session.transcript[0].text == "Keypad: 12345"
+
+    @pytest.mark.parametrize("grace", [0.0, 0.3])
+    async def test_the_line_stays_up(self, grace: float) -> None:
+        async def hang_up() -> bool:
+            return await current_voice_session().commit_hangup()
+
+        model = _Model(_tool_call("hang_up"), "Go on.", "Got it.")
+        session, stt, tts = _session(model, tools=[hang_up], hangup_grace_secs=grace, dtmf_timeout_secs=1.5)
+
+        async def drive(_events: list) -> None:
+            await stt.inject(TranscriptEvent(type="committed", text="No, that's all, thanks. Bye."))
+            await _until(lambda: tts.synthesized_texts)
+            await _press(session, "45", 0.0)
+            await _until(lambda: "Keypad: 45" in [e.text for e in session.transcript])
+            await _until(lambda: not session._assistant_active)
+            assert not session.closed
+
+        await _run(session, stt, drive)
+
+    @pytest.mark.parametrize("every", [0.0, 0.2])
+    async def test_it_finishes_the_sentence_before_it(self, every: float) -> None:
+        """Said "my order number is", then the keys. With 0.2 s between them, the hold would run out half way."""
+        model = _Model("Found it.")
+        session, stt, tts = _session(model, dtmf_timeout_secs=0.4)
+        session.turn_detector = _Holds()
+
+        async def drive(_events: list) -> None:
+            await stt.inject(TranscriptEvent(type="committed", text="My order number is"))
+            await _until(lambda: session._caller.held_text)
+            await _press(session, "4521#", every)
+            await _until(lambda: tts.synthesized_texts)
+
+        await _run(session, stt, drive)
+        assert [e.text for e in session.transcript] == ["My order number is Keypad: 4521#", "Found it."]
+        assert len(model.calls) == 1
+
+    async def test_live(self) -> None:
+        """GPT-Live: a notice waits, and a goodbye does not drop the line half way through an entry."""
+        prompts: list[str] = []
+
+        async def backend(session, _did, prompt: str) -> str:
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                session.end_call()
+            return "Bye."
+
+        t = FakeLiveTransport([30.0])
+        s = LiveSession(t, on_delegation=backend, delegation_settle_ms=0, dtmf_timeout_secs=2.5)
+
+        async def drive() -> None:
+            await _press(s, "9#", 0.0)
+            await _until(lambda: prompts)
+            await asyncio.sleep(1.5)
+            await _press(s, "4", 2.2)  # the line would have dropped 3 s after the answer
+            await s.notify("The report is ready.")
+            await _press(s, "5#", 0.0)
+            await _until(lambda: len(prompts) == 2)
+            assert not s.closed
+            await s.close()
+
+        async with asyncio.timeout(15):
+            driving = None
+            async for ev in s.run(_mic()):
+                if isinstance(ev, SessionStarted):
+                    driving = asyncio.create_task(drive())
+            await driving
+        assert "Keypad: 45#" in prompts[1]
 
 
 class TestLiveSession:
@@ -301,6 +419,35 @@ class TestLiveSession:
         # caller bubble, which must not be the keys.
         assert [(e.role, e.text) for e in s.transcript] == [("user", "Keypad: 4521#")]
         assert [e.text for e in events if isinstance(e, TranscriptCommitted)] == []
+
+    async def test_the_backend_knows_what_the_digits_are_for(self) -> None:
+        """The voice model asked for the number by itself: the backend has not heard of it."""
+        prompts: list[str] = []
+
+        async def backend(_session, _did, prompt: str) -> str:
+            prompts.append(prompt)
+            return "Done."
+
+        t = FakeLiveTransport([user("Where is my order?", 500, 1500), agent_tx("Type its number.", 1800, 2600), 30.0])
+        s = LiveSession(t, on_delegation=backend, delegation_settle_ms=0)
+
+        async def drive() -> None:
+            await _until(lambda: len(s._fragments) == 2)
+            for i, entry in enumerate(("4521#", "7#"), 1):
+                await _press(s, entry, 0.0)
+                await _until(lambda i=i: len(prompts) == i)
+            await s.close()
+
+        async with asyncio.timeout(8):
+            async for ev in s.run(_mic()):
+                if isinstance(ev, SessionStarted):
+                    driving = asyncio.create_task(drive())
+            await driving
+        said = "user: Where is my order?\nassistant: Type its number.\nuser: Keypad: 4521#"
+        # The next entry does not repeat it.
+        assert prompts[0].endswith(said) and prompts[1] == "Keypad: 7#"
+        typed = [e.text for e in s.transcript if e.text.startswith("Keypad")]
+        assert typed == ["Keypad: 4521#", "Keypad: 7#"]  # the record has the entry alone
 
     @pytest.mark.parametrize("reconnecting", [False, True])
     async def test_the_entry_takes_its_place_in_the_transcript(self, monkeypatch, reconnecting: bool) -> None:

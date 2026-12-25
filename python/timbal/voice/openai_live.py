@@ -723,6 +723,10 @@ def default_delegation_prompt(session: LiveSession, delegation_id: str) -> str:
     rows = [r for r in session.transcript_since_last_delegation() if r.delta]
     if not rows:
         return context + "The caller asked for help but no transcript is available yet. Ask what they need."
+    return _DELEGATION_PREAMBLE + "\n\n" + context + "\n".join(_conversation(rows))
+
+
+def _conversation(rows: list[TranscriptFragment]) -> list[str]:
     lines = []
     for i, row in enumerate(rows):
         over = any(
@@ -730,7 +734,7 @@ def default_delegation_prompt(session: LiveSession, delegation_id: str) -> str:
             for o in rows[:i]
         )
         lines.append(f"{row.role}{' (speaking over the other)' if over else ''}: {row.delta}")
-    return _DELEGATION_PREAMBLE + "\n\n" + context + "\n".join(lines)
+    return lines
 
 
 # What a run is told before the transcript. Everything from "The voice layer repeats" on is
@@ -951,6 +955,7 @@ class LiveSession:
         self._delegations: dict[str, dict[str, Any]] = {}
         self._last_voice_request: str | None = None
         self._last_delegation_fragment_idx = 0
+        self._typed_fragment_idx = 0  # how much of the conversation the last keypad entry's prompt had
         self._prompt_end: int | None = None
         self._last_run_context: RunContext | None = None
         self._session_context: contextvars.Context | None = None
@@ -1334,6 +1339,8 @@ class LiveSession:
             return "agent_speaking"
         if self._user_fragment_at is not None and now - self._user_fragment_at < self._row_quiet_secs:
             return "caller_speaking"
+        if self._caller_typing():
+            return "caller_typing"
         return None
 
     async def refuse_recording(self) -> bool:
@@ -1454,10 +1461,25 @@ class LiveSession:
             self._transcript_starts.insert(idx, began)
             self._transcript.insert(idx, TranscriptEntry(role="user", text=text))
             self._taps += 1
-            self._start_delegation(f"keypad_{self._taps}", None, prompt=text)
+            self._start_delegation(f"keypad_{self._taps}", None, prompt=self._typed_prompt(text))
         if self._connected.is_set():
             await self._keypad_context(text)
         return True
+
+    def _typed_prompt(self, text: str) -> str:
+        """A keypad entry, with what was said since the agent last heard of the call: "your order number?" was
+        asked by the voice model, and without it the digits mean nothing. The next spoken request has it too."""
+        cut, self._typed_fragment_idx = self._typed_fragment_idx, len(self._fragments)
+        cut = max(cut, self._last_delegation_fragment_idx)
+        window = self._fragments[cut:]
+        rows = [r for r in self._timeline_rows(self._assistant_row_before(cut, window) + window) if r.delta]
+        if not rows:
+            return text
+        return _DELEGATION_PREAMBLE + "\n\n" + "\n".join([*_conversation(rows), f"user: {text}"])
+
+    def _caller_typing(self) -> bool:
+        """The caller is in the middle of a keypad entry, which counts as speaking."""
+        return self._keypad is not None and self._keypad.active
 
     async def _keypad_context(self, text: str) -> None:
         await self._entry_context(f"The caller typed on the phone keypad. {text}")
@@ -1732,7 +1754,7 @@ class LiveSession:
                     finished = now - self._speech_at >= quiet_secs
                 else:
                     finished = now - handed_at >= _GOODBYE_START_SECS
-                if finished and not caller_active:
+                if finished and not caller_active and not self._caller_typing():
                     break
                 await asyncio.sleep(0.05)
             if self._closed:

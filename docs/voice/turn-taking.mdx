@@ -174,6 +174,31 @@ Callers who hesitate but are not dictating an entity need a different knob. Set 
 
 `entity_patience` composes with the holds a `local` or `lexical` detector already returns. Those holds stay; an open entity only lengthens one that would otherwise be shorter. It does not turn a noise or hesitation commit into a turn.
 
+## Keypad digits on phone calls
+
+On LiveKit SIP, Twilio, and Telnyx calls, the digits a caller presses reach the agent as something they said: `Keypad: 4521#`. An entry ends at `#`, after 1.5 seconds without a new key, or at 32 keys. This is on by default for both voice pipelines. Tell the agent what to expect in its prompt:
+
+```python
+agent = Agent(
+    name="orders",
+    model="anthropic/claude-sonnet-5-6",
+    system_prompt=(
+        "Callers can type their order number. It reaches you as `Keypad: 4521#`: the digits are the number, "
+        "and # only ends it. Read the digits back one by one before you look the order up."
+    ),
+    voice_config={"dtmf_timeout_secs": 3.0},
+)
+```
+
+`dtmf_timeout_secs` is the pause that ends an entry, up to 10 seconds. `None` turns keypad digits off. A client cannot change it.
+
+- **Typing counts as speaking.** While the caller is in the middle of an entry, silence prompts and `notify` wait, and the agent does not hang up.
+- **An entry finishes the sentence before it.** "My order number is" and then `4521#` is one turn.
+- **An entry interrupts the agent** once it is complete, as speech does.
+- **After a handover to a person**, only the caller's keys count. They go into the transcript and the agent does not answer them.
+
+The digits are in the transcript, in the agent's traces and in the server's log previews, like anything the caller says. The log line of each key press leaves the key out. On a call whose caller [refused the recording](/voice/recording#when-a-caller-refuses), the previews are left out too.
+
 ## Custom clients
 
 WebSocket clients must report cumulative milliseconds of audio actually played and discard queued audio on `interrupted`. Reporting received bytes as played can preserve words the caller never heard. WebRTC and LiveKit use the server's paced media clock. See [Transports](/voice/transports) for the wire contract and [Events and usage](/voice/observability) for interruption metrics.
