@@ -4,6 +4,7 @@ import asyncio
 import time
 
 import pytest
+from pydantic import BaseModel
 from timbal import Agent, Tool
 from timbal.core.agent import DEFAULT_DENIAL_NOTICE
 from timbal.core.llm import router as router_module
@@ -437,7 +438,7 @@ class TestIdleWatchdog:
         assert "stream_idle_timeout" not in agent._llm.default_params
 
 
-# -- Empty answer at the output limit ----------------------------------------------
+# -- Empty model answers -----------------------------------------------------------
 
 
 def thinking_only(stop_reason="max_tokens"):
@@ -459,6 +460,46 @@ def in_order(*responses):
 async def llm_inputs(output):
     trace = await RunContext(tracing_provider=InMemoryTracingProvider)._get_parent_trace(output.run_id)
     return [s.input for s in sorted(trace.values(), key=lambda s: s.t0) if s.path.endswith(".llm")]
+
+
+class Answer(BaseModel):
+    value: int
+
+
+class TestEmptyStructuredAnswer:
+    @pytest.mark.parametrize(
+        "reply",
+        [Message(role="assistant", content=[], stop_reason="end_turn"), thinking_only("end_turn")],
+        ids=["empty", "thinking-only"],
+    )
+    async def test_no_text_gets_validation_feedback(self, reply):
+        agent = Agent(
+            name="agent",
+            model=in_order(reply, '{"value": 42}'),
+            output_model=Answer,
+            max_iter=2,
+            tracing_provider=InMemoryTracingProvider,
+        )
+        out = await agent(prompt="q").collect()
+        assert out.status.code == "success", out.error
+        assert out.output == Answer(value=42)
+        memory = await memory_of(out)
+        assert memory[-2].metadata["kind"] == "output_validation"
+        assert "no text" in memory[-2].collect_text()
+
+    async def test_no_text_exhausts_the_validation_budget(self):
+        agent = Agent(
+            name="agent",
+            model=TestModel(responses=[Message(role="assistant", content=[], stop_reason="end_turn")]),
+            output_model=Answer,
+            max_iter=2,
+            tracing_provider=InMemoryTracingProvider,
+        )
+        out = await agent(prompt="q").collect()
+        assert out.status.code == "error"
+        assert out.error["type"] == "RuntimeError"
+        assert "Output model validation failed after 2 attempts" in out.error["message"]
+        assert len(await llm_inputs(out)) == 2
 
 
 class TestEmptyAtLimit:
@@ -572,11 +613,6 @@ class TestEmptyAtLimit:
     )
     async def test_structured_output_is_retried_too(self, empty):
         """Not spent as an output-validation round: the larger budget is the one recovery."""
-        from pydantic import BaseModel
-
-        class Answer(BaseModel):
-            value: int
-
         agent = Agent(
             name="agent",
             model=in_order(empty, '{"value": 42}'),
@@ -624,11 +660,6 @@ class TestEmptyAtLimit:
 
     @pytest.mark.parametrize("empty_first", [True, False], ids=["empty-first", "correction-first"])
     async def test_an_empty_reply_and_a_correction_spend_only_one_extra_step(self, empty_first):
-        from pydantic import BaseModel
-
-        class Answer(BaseModel):
-            value: int
-
         invalid = Message(role="assistant", content=[TextContent(text='{"value": "invalid"}')])
         first, second = (thinking_only(), invalid) if empty_first else (invalid, thinking_only())
         agent = Agent(
@@ -673,22 +704,19 @@ class TestEmptyAtLimit:
         assert [bool(i.get("tools")) for i in inputs] == [True, False, False]
         assert len(tool_results(await memory_of(out))) == 1
 
-    async def test_validated_answer_finishes_without_dispatching_calls_in_the_same_reply(self):
-        from pydantic import BaseModel
-
-        class Answer(BaseModel):
-            value: int
-
+    @pytest.mark.parametrize("with_answer", [True, False], ids=["with-answer", "tool-only"])
+    async def test_structured_output_does_not_dispatch_calls_in_the_reply(self, with_answer):
         calls = []
 
         def write() -> None:
             calls.append("write")
 
         reply = call("write")
-        reply.content.insert(0, TextContent(text='{"value": 42}'))
+        if with_answer:
+            reply.content.insert(0, TextContent(text='{"value": 42}'))
         agent = Agent(
             name="agent",
-            model=in_order(reply),
+            model=in_order(reply, '{"value": 42}'),
             tools=[write],
             output_model=Answer,
             tracing_provider=InMemoryTracingProvider,
@@ -696,14 +724,9 @@ class TestEmptyAtLimit:
         out = await agent(prompt="q").collect()
         assert out.status.code == "success", out.error
         assert out.output == Answer(value=42) and not calls
-        assert len(await llm_inputs(out)) == 1
+        assert len(await llm_inputs(out)) == (1 if with_answer else 2)
 
     async def test_structured_output_still_empty_fails_clearly(self):
-        from pydantic import BaseModel
-
-        class Answer(BaseModel):
-            value: int
-
         agent = Agent(
             name="agent",
             model=TestModel(responses=[thinking_only(), thinking_only()]),

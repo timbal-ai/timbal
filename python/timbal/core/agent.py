@@ -2067,7 +2067,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         if checks.buffer:
             checks.prepare_replay(replacement)
 
-    def _validate_model_answer(self, event: OutputEvent, step: int) -> Message | None:
+    def _validate_model_answer(self, event: OutputEvent, turn: _AgentTurn, step: int) -> Message | None:
         """Replace the event output on success, or return correction feedback for the next step."""
         # A token limit reached before any text gets a larger budget without spending a correction round.
         if _empty_at_limit(event.output) and not any(
@@ -2085,6 +2085,12 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 except (json.JSONDecodeError, ValueError, ValidationError) as exc:
                     error = str(exc)
                     logger.warning(f"Output validation failed: {error}")
+        else:
+            if error is None and event.status.code == "success":
+                # A rejected tool-only reply must not become a pending call on retry or resume.
+                if turn.stored and resume.pending_calls(turn.span.memory):
+                    pop_memory(turn.span)
+                error = "The model returned no text. Return JSON matching the requested schema."
         if not error:
             return None
         if step >= self.max_iter - 1:
@@ -2149,7 +2155,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         turn.usage = event.usage
         self._record_context_measurement(turn.span, event, sent + 1)
         if self.output_model is not None:
-            feedback = self._validate_model_answer(event, step)
+            feedback = self._validate_model_answer(event, turn, step)
             if feedback is not None:
                 await append_memory(turn.span, feedback)
                 turn.retry_with_feedback = True
