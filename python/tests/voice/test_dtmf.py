@@ -11,11 +11,17 @@ from pydantic import ValidationError
 from timbal import Agent
 from timbal.core.test_model import TestModel
 from timbal.state import get_run_context
-from timbal.voice import DelegationResult, LiveSession, SessionStarted, TranscriptCommitted, VoiceSession
+from timbal.voice import (
+    DelegationResult,
+    LiveSession,
+    SessionStarted,
+    TranscriptCommitted,
+    VoiceSession,
+)
 from timbal.voice.config import VoiceConfig
 from timbal.voice.dtmf import DEFAULT_DTMF_TIMEOUT_SECS, MAX_KEYPAD_DIGITS, KeypadBuffer
 
-from .test_openai_live import CLOSED, FakeLiveTransport, _collect, _mic
+from .test_openai_live import CLOSED, FakeLiveTransport, _collect, _mic, _ReleasingTransport, delegation, user
 from .test_session import DelayedMockSTT, MockSTT, MockTTS
 from .test_voice_events import _tool_call
 
@@ -312,3 +318,81 @@ class TestLiveSession:
         assert await s._submit_keypad("Keypad: 1#")
         order = [e.text for e in s.transcript]
         assert order == (["Hola", "Keypad: 1#"] if reconnecting else ["Keypad: 1#", "Hola"])
+
+
+@pytest.mark.parametrize("entry", ["keypad", "app"])
+class TestTheVoiceModelAsksByItself:
+    """Told what the caller typed or tapped, GPT-Live sometimes delegates too, with nothing said (a real call,
+    2026-12-25). The backend has the entry already: that request must not take the place of its answer."""
+
+    @pytest.fixture(autouse=True)
+    def _short_lag(self, monkeypatch) -> None:
+        monkeypatch.setattr("timbal.voice.openai_live._CALLER_TRANSCRIPT_LAG_SECS", 0.3)
+
+    async def _call(self, entry: str, script: list, backend) -> tuple[LiveSession, FakeLiveTransport, list]:
+        """A call where the caller makes ``entry`` at the start. ``backend(session, gate, prompt)`` answers."""
+        gate = asyncio.Event()
+        t = _ReleasingTransport(script, gate)
+        s = LiveSession(t, on_delegation=lambda s, _did, prompt: backend(s, gate, prompt), delegation_settle_ms=0)
+        events = []
+        async with asyncio.timeout(8):
+            async for ev in s.run(_mic()):
+                events.append(ev)
+                if isinstance(ev, SessionStarted):
+                    if entry == "keypad":
+                        assert all(s.submit_dtmf(key) for key in "4521#")
+                    else:
+                        assert await s.submit_user_text("4521")
+        return s, t, [e for e in events if isinstance(e, DelegationResult)]
+
+    async def test_the_entry_is_answered_once_and_aloud(self, entry: str) -> None:
+        prompts: list[str] = []
+
+        async def backend(_session, gate: asyncio.Event, prompt: str) -> str:
+            prompts.append(prompt)
+            await gate.wait()
+            return "Order 4521 ships today."
+
+        script = ["<wait:append>", delegation("own", 9400), 0.05, "<release>", "<wait:commentary>", 0.6, CLOSED]
+        _, t, results = await self._call(entry, script, backend)
+        assert len(prompts) == 1 and "4521" in prompts[0]
+        assert [(r.stale, r.spoken) for r in results] == [(False, True)]
+        assert [c["content"] for c in t.commands("session.commentary.append")] == ["Order 4521 ships today."]
+        # Its own request is not left open.
+        assert [c["delegation_id"] for c in t.commands("session.thinking.append")] == [None, "own"]
+
+    @pytest.mark.parametrize("words_first", [True, False])
+    async def test_what_the_caller_says_is_still_asked(self, entry: str, words_first: bool) -> None:
+        prompts: list[str] = []
+
+        async def backend(_session, _gate: asyncio.Event, prompt: str) -> str:
+            prompts.append(prompt)
+            return "Done."
+
+        said, asks = user("And where is my invoice?", 9000, 9900), delegation("asked", 9950)
+        script = ["<wait:append>", *([said, asks] if words_first else [asks, 0.1, said]), 0.8, CLOSED]
+        s, _, _ = await self._call(entry, script, backend)
+        assert len(prompts) == 2 and "And where is my invoice?" in prompts[1]
+        assert s.delegations["asked"]["spoken"]
+
+    async def test_a_hangup_the_entry_asked_for_goes_on(self, entry: str) -> None:
+        async def backend(session, gate: asyncio.Event, _prompt: str) -> str:
+            session.end_call()
+            await gate.wait()
+            return "Goodbye."
+
+        script = ["<wait:append>", delegation("own", 9400), 0.05, "<release>", 6.0]
+        s, t, _ = await self._call(entry, script, backend)
+        assert t.closed and "own" not in s.delegations
+
+
+async def test_without_an_entry_an_empty_request_still_runs() -> None:
+    prompts: list[str] = []
+
+    async def backend(_session, _did, prompt: str) -> str:
+        prompts.append(prompt)
+        return "What do you need?"
+
+    t = FakeLiveTransport([delegation("d", 1000), "<wait:commentary>", CLOSED])
+    await _collect(LiveSession(t, on_delegation=backend, delegation_settle_ms=0))
+    assert len(prompts) == 1 and "no transcript is available" in prompts[0]

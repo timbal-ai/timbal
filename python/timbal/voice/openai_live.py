@@ -206,6 +206,9 @@ _GOODBYE_MAX_SECS = 30.0
 # The caller's words arrive this long after they said them, at most (1-1.5 s, measured). ``commit_hangup``
 # waits it out after the goodbye: a "wait" said over it has to be read before the line drops.
 _CALLER_TRANSCRIPT_LAG_SECS = 1.5
+# Told what the caller typed or tapped, the voice model may delegate by itself. For this long after the note, a
+# request with nothing from the caller around it is held for their words (:meth:`LiveSession._hold_request`).
+_ENTRY_ECHO_SECS = 3.0
 # ``notify``: how long the voice model must have been quiet before the agent speaks up on its own, and how often
 # the line is looked at while it is not ("the caller has finished" has no event).
 _EVENT_QUIET_SECS = 0.8
@@ -943,6 +946,8 @@ class LiveSession:
         self._language_line: str | None = None
         self._delegation_lock = asyncio.Lock()
         self._delegation_tasks: set[asyncio.Task] = set()
+        self._entry_told_at: float | None = None  # monotonic, last note about something typed or tapped
+        self._held_requests: set[asyncio.Task] = set()
         self._delegations: dict[str, dict[str, Any]] = {}
         self._last_voice_request: str | None = None
         self._last_delegation_fragment_idx = 0
@@ -1409,8 +1414,7 @@ class LiveSession:
             answer(interaction_id=interaction_id, value=text, run_id=run_id)
         self._taps += 1
         self._start_delegation(f"app_answer_{self._taps}", None, prompt=text)
-        with contextlib.suppress(Exception):
-            await self.context(f"The caller answered in the app: {text}")
+        await self._entry_context(f"The caller answered in the app: {text}")
         return True
 
     def submit_dtmf(self, digit: str) -> bool:
@@ -1456,8 +1460,47 @@ class LiveSession:
         return True
 
     async def _keypad_context(self, text: str) -> None:
+        await self._entry_context(f"The caller typed on the phone keypad. {text}")
+
+    async def _entry_context(self, note: str) -> None:
+        self._entry_told_at = time.monotonic()
         with contextlib.suppress(Exception):
-            await self.context(f"The caller typed on the phone keypad. {text}")
+            await self.context(note)
+
+    def _asked_after_an_entry(self) -> bool:
+        """A request that comes now follows something typed or tapped, and the caller has not just spoken."""
+        now = time.monotonic()
+        return (
+            self._entry_told_at is not None
+            and now - self._entry_told_at < _ENTRY_ECHO_SECS
+            and (self._user_fragment_at is None or now - self._user_fragment_at >= _ENTRY_ECHO_SECS)
+        )
+
+    async def _hold_request(self, delegation_id: str, offset_ms: int | None) -> None:
+        """Start the request once the caller's words for it arrive, or answer it quietly when there are none.
+
+        The backend has the entry already. Taken for a new request, this one would make the answer to the entry
+        stale, run the agent a second time, and call off a hangup the entry asked for.
+        """
+        generation, heard = self._generation, self._user_fragment_at
+        give_up = time.monotonic() + _CALLER_TRANSCRIPT_LAG_SECS
+        while self._user_fragment_at == heard and time.monotonic() < give_up:
+            await asyncio.sleep(0.05)
+        if self._closed or self._generation != generation:
+            return  # the socket that asked is gone
+        if self._user_fragment_at != heard:
+            self._start_delegation(delegation_id, offset_ms)
+            return
+        logger.info("openai_live_request_without_words", delegation_id=delegation_id)
+        with contextlib.suppress(Exception):
+            await self.transport.send(
+                {
+                    "type": "session.thinking.append",
+                    "delegation_id": delegation_id,
+                    "content": "The backend already has what the caller typed or tapped, and its answer comes by "
+                    "itself. The caller said nothing else. If they did ask for something else, delegate again.",
+                }
+            )
 
     def end_call(self, *, grace_secs: float | None = None) -> None:
         """Hang up once the goodbye has been heard.
@@ -1974,7 +2017,12 @@ class LiveSession:
                 # beyond surfacing it. Nested ``response.event`` envelopes follow.
                 await self._emit(DelegationCreated(delegation_id=did, prompt=""))
                 return
-            self._start_delegation(did, ev.get("offset_ms"))
+            if self._asked_after_an_entry():
+                held = asyncio.create_task(self._hold_request(did, ev.get("offset_ms")), name="live-held-request")
+                self._held_requests.add(held)
+                held.add_done_callback(self._held_requests.discard)
+            else:
+                self._start_delegation(did, ev.get("offset_ms"))
         elif typ == "response.event":
             inner = (ev.get("event") or {}).get("type", "")
             if inner == "response.output_text.delta":
@@ -2883,6 +2931,9 @@ class LiveSession:
         if self._event_watch is not None:
             self._event_watch.cancel()
             await asyncio.gather(self._event_watch, return_exceptions=True)
+        for held in list(self._held_requests):
+            held.cancel()
+        await asyncio.gather(*self._held_requests, return_exceptions=True)
         if self._delegation_tasks:
             # Backend work outlives speech by design, but not the session.
             for t in list(self._delegation_tasks):
