@@ -183,6 +183,40 @@ HTTPS input URLs connect directly to validated public addresses and bypass proxy
 `SSL_CERT_FILE` and `SSL_CERT_DIR` for certificate verification. Deployments that require an
 egress proxy should pass image attachments or image data URLs.
 
+### Google Merchant Center
+
+17 tools for the [Merchant API](https://developers.google.com/merchant/api/overview), which replaced the Content API for Shopping. They import from `timbal.tools`.
+
+- **Read**: `GoogleMerchantListAccounts`, `GoogleMerchantGetAccount`, `GoogleMerchantListAccountIssues`, `GoogleMerchantListProducts`, `GoogleMerchantGetProduct`, `GoogleMerchantListProductStatuses`, `GoogleMerchantGetProductStatus`, `GoogleMerchantListLocalInventory`, `GoogleMerchantListDatafeeds`, `GoogleMerchantGetDatafeed`, `GoogleMerchantListPromotions`, `GoogleMerchantGetPerformanceReport` and `GoogleMerchantRunReportQuery`.
+- **Write**: `GoogleMerchantInsertProduct`, `GoogleMerchantUpdateProduct`, `GoogleMerchantDeleteProduct` and `GoogleMerchantCreateDataSource`.
+
+```python
+from timbal import Agent
+from timbal.tools import GoogleMerchantGetPerformanceReport, GoogleMerchantListProductStatuses, GoogleMerchantUpdateProduct
+
+agent = Agent(
+    name="shopping_agent",
+    model="openai/gpt-6.1-terra",
+    tools=[
+        GoogleMerchantListProductStatuses(default_merchant_id="123456789"),
+        GoogleMerchantGetPerformanceReport(default_merchant_id="123456789"),
+        GoogleMerchantUpdateProduct(default_merchant_id="123456789", requires_approval=True),
+    ],
+)
+```
+
+The login is a Google OAuth access token with the scope `https://www.googleapis.com/auth/content`. It resolves `token` on the tool → `Integration("google_merchant_center")` → env `GOOGLE_MERCHANT_CENTER_ACCESS_TOKEN`. The environment is not read when there is an integration. The account is `merchant_id` in the call, then `default_merchant_id` on the tool, then `GOOGLE_MERCHANT_ID`.
+
+<Warning>
+Google answers 401 to every call until the Google Cloud project that issued the token is [registered](https://developers.google.com/merchant/api/guides/quickstart/registration). The owner of the project does it once, in their own Merchant Center account. A project can be registered in one account only, so never do it with a customer's login.
+</Warning>
+
+- **Product ids** are `contentLanguage~feedLabel~offerId`, such as `en~US~sku123`. Ids of the Content API, such as `online:en:US:sku123`, are translated.
+- **Data sources** replace datafeeds, and a product can only be written to one with `API` as its input. Inserting needs `data_source`, or `default_data_source` on the tool. Updating and deleting look up the one the product is in.
+- **Products** carry their attributes inside `productAttributes`, with prices in micros: `{"amountMicros": "9990000", "currencyCode": "USD"}` is 9.99. A product in the format of the Content API is refused with what to change.
+- **Updates** change only the attributes you pass. Set one to `None` to remove it.
+- **Delays**: a product that was just written takes several minutes to appear in the reading tools.
+
 ### WebSearch
 
 `WebSearch` enables agents to search the web. 
