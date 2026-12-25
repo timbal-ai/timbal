@@ -162,6 +162,7 @@ class Fault:
         self.taken: int | None = None  # the version the other process left the row at
         self.session = None
         self.stop = None  # what a "stop" fault calls: the client's stop()
+        self.before_trace = None
         self.stalled = False
 
     def write(self) -> bool:
@@ -234,6 +235,8 @@ class FaultySqlite(SqliteTracingProvider):
     @classmethod
     async def _store(cls, run_context):
         if cls.fault is not None:
+            if cls.fault.before_trace is not None:
+                await cls.fault.before_trace(run_context)
             if not cls.fault.write():
                 raise asyncio.CancelledError
             if cls.fault.failing("trace"):
@@ -850,13 +853,30 @@ async def approval_abandoned(c):
 
 
 async def approval_abandoned_as_it_parks(c):
-    """The stop comes when the turn has just asked for approval and is ending: with the trace store away it
-    is still busy then, waiting for its trace, and not parked yet."""
-    await c.send("pay")
-    if await c.until(lambda: c.session.turns or c.at_rest()):
-        await asyncio.sleep(0.012)
-        if c.calls["charge"] == 0 and await c.send("never mind", mode="interrupt"):
+    """Stop after the approval reaches the agent but before its final trace save."""
+    saving, release_save = asyncio.Event(), asyncio.Event()
+
+    async def hold_final_save(context):
+        if not context.pending_approvals():
+            return
+        root = context.root_span()
+        if root.t1 is None:
+            # Let the agent see the card before the tool saves its trace. A crash can leave this
+            # as the last stored trace, with a waiting approval but no end time on the root.
+            await c.until(lambda: root.status is not None)
+            return
+        c.fault.before_trace = None
+        saving.set()
+        await release_save.wait()
+
+    c.fault.before_trace = hold_final_save
+    try:
+        await c.send("pay")
+        await c.until(lambda: saving.is_set() or c.at_rest())
+        if saving.is_set() and await c.send("never mind", mode="interrupt"):
             c.must_not_run.add("charge")
+    finally:
+        release_save.set()
     await c.settle()
 
 
@@ -1383,6 +1403,13 @@ async def sweep(tmp_path, scenario, durability, kind, **options):
 @pytest.mark.parametrize("scenario", sorted(SCENARIOS))
 async def test_a_crash_at_any_write_loses_and_repeats_nothing(tmp_path, scenario, durability):
     failures, points = await sweep(tmp_path, scenario, durability, "die")
+    assert not failures, f"{len(failures)} of {points} crash points:\n" + "\n".join(failures)
+
+
+async def test_a_partial_approval_does_not_repeat_a_parallel_call(tmp_path, monkeypatch):
+    """The stored trace can show the approval before it shows the other tool's result."""
+    monkeypatch.setitem(PLANS, "pay", [("charge", "work")])
+    failures, points = await sweep(tmp_path, "approval_abandoned_as_it_parks", "sync", "die")
     assert not failures, f"{len(failures)} of {points} crash points:\n" + "\n".join(failures)
 
 

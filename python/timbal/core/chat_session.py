@@ -2644,7 +2644,10 @@ class ChatSession:
         stopped = bool(in_flight.get("stopped")) or _interrupts_waiting(snapshot.pending, in_flight)
         shown = recovery._shown_events(root) if root is not None else set()
         dispatched = in_flight.get("dispatched")
-        if "steering_from" in in_flight and (stopped or (root is None and dispatched)):
+        # A child can publish a question before the agent finishes saving its batch. Continuing from
+        # that partial trace would reopen a stopped question and could run a sibling tool twice.
+        use_parent = root is None or (root.t1 is None and is_parked(root.status))
+        if "steering_from" in in_flight and (stopped or (use_parent and dispatched)):
             # These paths consume the turn's input. Return a batch still awaiting delivery to the queue first;
             # a trace newer than the snapshot can prove the turn took it.
             start = in_flight["steering_from"]
@@ -2718,11 +2721,11 @@ class ChatSession:
                 else:
                     self._resume = _load_resume(in_flight["resume"], in_flight.get("answer_format"))
             return "requeued", replay, consumed
-        if root is None:
-            # It may have acted and no trace of it is stored (a provider that saves at the end of a run, or
-            # in the background). Nothing is run again: the recovery turn is told what it was answering (no
-            # stored run holds that) and which calls it had started.
+        if use_parent:
+            # Recover from the recorded dispatches. Startup must also look for questions on the
+            # chosen parent, or _load_parked will pick up the partial trace from the snapshot's head.
             self._scheduler.head = in_flight.get("parent_id")
+            self._restore_from = self.head
             self._root_at(None, in_flight)
             asked = recovery.asked_before_restart(events, in_flight, redact, as_sent)
             consumed.update(event["id"] for event in events)
