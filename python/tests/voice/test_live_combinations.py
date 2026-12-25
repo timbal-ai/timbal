@@ -62,6 +62,40 @@ async def test_keypad_context_respects_the_custom_prompt():
         assert prompt.count("Keypad: 1#") == 1
 
 
+async def test_a_custom_prompt_can_look_its_request_up():
+    def builder(session, delegation_id):
+        return f"At {session.delegations[delegation_id]['offset_ms']} ms."
+
+    async with Call(says, delegation_prompt=builder) as call:
+        call.model.put(user(" Where is my order?", 1000, 2000))
+        await until(lambda: call.session._fragments)
+        keys(call.session, "1#")
+        await until(call.said)
+        assert call.prompts[0].endswith("ms.\nuser: Keypad: 1#")
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("entry", ["keys", "tap"])
+async def test_a_question_before_an_entry_is_still_asked(entry, late):
+    """Asked, and the caller types or taps at once: its transcript can come before the entry or after it."""
+    async with Call(says) as call:
+        call.session._generation_started_at -= 10
+        question = user(" Where is my invoice?", 8000, 9500)
+        if not late:
+            call.model.put(question)
+            await until(lambda: call.session._fragments)
+        if entry == "keys":
+            keys(call.session, "4521#")
+        else:
+            assert await call.session.submit_user_text("4521")
+        await until(lambda: thinking(call))
+        call.model.put(delegation("asked", 10200))
+        if late:
+            await until(lambda: call.session._held_requests)
+            call.model.put(question)
+        await until(lambda: not call.session._held_requests and any("invoice" in p for p in call.prompts))
+
+
 @pytest.mark.parametrize("late", [False, True])
 async def test_a_short_answer_after_the_keys_reaches_the_backend(late):
     async with Call(says) as call:

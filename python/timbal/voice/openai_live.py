@@ -1460,8 +1460,7 @@ class LiveSession:
             self._transcript_starts.insert(idx, began)
             self._transcript.insert(idx, TranscriptEntry(role="user", text=text))
             self._taps += 1
-            did = f"keypad_{self._taps}"
-            self._start_delegation(did, now_ms, prompt=self._typed_prompt(did, text))
+            self._start_delegation(f"keypad_{self._taps}", now_ms, prompt=text, typed=True)
         if self._connected.is_set():
             await self._keypad_context(text)
         return True
@@ -1504,18 +1503,26 @@ class LiveSession:
             await self.context(note)
 
     def _has_untold_words(self, offset_ms: int | None) -> bool:
-        """Did the caller speak between the entry and this request? Even one word can answer a question."""
+        """Did the caller say something, up to this request, that the backend has not had?
+
+        Since the entry even one word counts: it can answer a question. From before it an "okay" does not, but a
+        question does: a tap goes without it, and its transcript can arrive after the keys.
+        """
         start = max(self._last_delegation_fragment_idx, self._typed_fragment_idx)
         # Compare on the session clock. Speech from before the entry can be transcribed after it.
         entry_ms = 0
         if self._entry_told_at is not None and self._generation_started_at is not None:
             entry_ms = int((self._entry_told_at - self._generation_started_at) * 1000)
+        before = ""
         for f in self._fragments[start:]:
             if f.role != "user" or f.generation != self._generation or not f.delta.strip():
                 continue
-            if (not f.end_ms or f.end_ms > entry_ms) and (offset_ms is None or f.start_ms <= offset_ms):
+            if offset_ms is not None and f.start_ms > offset_ms:
+                continue
+            if not f.end_ms or f.end_ms > entry_ms:
                 return True
-        return False
+            before += f.delta
+        return bool(before) and not _BACKCHANNEL.fullmatch(re.sub(r"\s+", " ", before).strip().lower())
 
     def _asked_after_an_entry(self, offset_ms: int | None) -> bool:
         return (
@@ -2243,7 +2250,9 @@ class LiveSession:
 
     # -- Internal: delegation ----------------------------------------------------
 
-    def _start_delegation(self, delegation_id: str, offset_ms: int | None, *, prompt: str | None = None) -> None:
+    def _start_delegation(
+        self, delegation_id: str, offset_ms: int | None, *, prompt: str | None = None, typed: bool = False
+    ) -> None:
         # Capture both the cursor and the socket here. By the time the task
         # starts, more fragments or even a replacement socket may have arrived.
         self._delegations[delegation_id] = {
@@ -2263,6 +2272,8 @@ class LiveSession:
                     previous["next_voice_id"] = delegation_id
             self._last_voice_request = delegation_id
             self._user_fragment_seen.set()  # an earlier request can stop settling
+        elif typed:
+            prompt = self._typed_prompt(delegation_id, prompt)  # a configured builder can look its request up
         # A carrier callback runs outside run() and has no caller session of its own.
         context = self._session_context.copy() if prompt is not None and self._session_context is not None else None
         task = asyncio.create_task(
