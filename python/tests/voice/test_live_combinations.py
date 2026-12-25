@@ -91,6 +91,8 @@ async def test_a_held_request_keeps_the_call(what, monkeypatch):
         dialed.append(to)
 
     async def backend(session, prompt):
+        if "wrong key" in prompt:
+            return "Of course."
         if what == "hangup":
             session.end_call()
         else:
@@ -104,7 +106,8 @@ async def test_a_held_request_keeps_the_call(what, monkeypatch):
         call.model.put(audio(SPEECH), delegation("wait", 3000))  # "No, wait!": GPT-Live delegates at once
         await asyncio.sleep(0.5)  # its words are still on the way
         call.model.put(user(" No, wait, I pressed the wrong key.", 2000, 2900))
-        await asyncio.sleep(0.5)
+        await until(lambda: "Of course." in call.said())
+        await asyncio.sleep(0.8)  # past the time in which it would have left
         assert not call.session.closed and not dialed
 
 
@@ -187,6 +190,25 @@ async def test_late_commit_of_a_run_that_timed_out():
         answer = await answer_session_request(call.session, json.dumps(request), token="test")
         await asyncio.sleep(1.5)
         assert answer == {"result": False} and not call.session.closed
+
+
+@pytest.mark.parametrize("early", [0.0, 0.02])
+async def test_a_timed_out_run_says_nothing_of_its_own(monkeypatch, early: float) -> None:
+    """The timer stops the tool, and the agent would go on without its result. Windows' timers can fire a moment
+    before the deadline, which left it the time to."""
+
+    async def slow() -> str:
+        """Slow."""
+        await asyncio.sleep(5)
+        return "x"
+
+    timeout = asyncio.timeout
+    monkeypatch.setattr(asyncio, "timeout", lambda secs: timeout(secs and max(0.0, secs - early)))
+    agent = Agent(name="a", model=TestModel(responses=[_tool_call("slow"), "Your order is lost."]), tools=[slow])
+    async with Call(agent=agent, delegation_timeout_secs=0.2) as call:
+        call.model.put(user(" Where is my order?", 1000, 1300), delegation("d1", 1300))
+        await until(call.said)
+        assert call.session.delegations["d1"]["error"] == "timeout" and "lost" not in str(call.said())
 
 
 async def test_commit_with_a_newer_request_waiting():

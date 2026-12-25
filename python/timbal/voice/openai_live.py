@@ -2736,12 +2736,10 @@ class LiveSession:
     async def _run_agent(self, delegation_id: str, prompt: str) -> tuple[str, str | None, str | None]:
         assert self.agent is not None
         # Own the run's context instead of reading it back from the ambient
-        # var afterwards: on Python 3.11 ``asyncio.wait_for`` below runs each
-        # ``__anext__`` in a Task with a *copy* of the contextvars, so the
-        # ``set_run_context`` the agent does on its first step never reaches
-        # this frame and the next delegation would start without a parent
-        # (no memory). A fresh context with an empty trace is adopted by the
-        # top-level invoke as the run's own, whichever task drives it.
+        # var afterwards, which depends on the task that drives the run: without
+        # it the next delegation would start without a parent (no memory). A
+        # fresh context with an empty trace is adopted by the top-level invoke
+        # as the run's own.
         provider = getattr(self.agent, "tracing_provider", TRACING_UNSET)
         prev = self._last_run_context
         if prev is not None:
@@ -2783,13 +2781,15 @@ class LiveSession:
         deadline = None if self.delegation_timeout_secs is None else time.monotonic() + self.delegation_timeout_secs
         try:
             while True:
-                nxt = agen.__anext__()
-                try:
-                    if deadline is None:
-                        event = await nxt
-                    else:
-                        event = await asyncio.wait_for(nxt, max(0.0, deadline - time.monotonic()))
-                except StopAsyncIteration:
+                left = None if deadline is None else deadline - time.monotonic()
+                if left is not None and left <= 0:
+                    raise TimeoutError
+                async with asyncio.timeout(left) as limit:
+                    event = await anext(agen, None)
+                if limit.expired():
+                    # The run took the cancellation for its tool's and went on: what it says now is made up.
+                    raise TimeoutError
+                if event is None:
                     break
                 self._delegations[delegation_id].setdefault("run_id", event.run_id)
                 tool_name: str | None = None

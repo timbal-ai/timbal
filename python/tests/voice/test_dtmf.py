@@ -32,13 +32,13 @@ from .test_session import DelayedMockSTT, MockSTT, MockTTS
 from .test_voice_events import _Model, _run, _session, _tool_call, _until
 
 
-def _collector() -> tuple[list[str], KeypadBuffer]:
+def _collector(pause: float = 0.05) -> tuple[list[str], KeypadBuffer]:
     got: list[str] = []
 
     async def on_entry(text: str) -> None:
         got.append(text)
 
-    return got, KeypadBuffer(0.05, on_entry)
+    return got, KeypadBuffer(pause, on_entry)
 
 
 async def _settle() -> None:
@@ -48,11 +48,11 @@ async def _settle() -> None:
 
 class TestKeypadBuffer:
     async def test_a_pause_ends_the_entry(self) -> None:
-        got, keys = _collector()
+        got, keys = _collector(pause=0.4)  # far from a tick of Windows' clock (15.6 ms)
         assert keys.feed("1") and keys.feed("2")
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0.05)
         assert got == [] and keys.pending == "12"
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.6)
         assert got == ["Keypad: 12"] and keys.pending == ""
 
     async def test_hash_ends_the_entry_at_once(self) -> None:
