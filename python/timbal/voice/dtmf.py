@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -28,6 +29,7 @@ MAX_KEYPAD_DIGITS = 32
 
 #: What an entry starts with. The log filter knows it too (``timbal.logs``).
 KEYPAD_PREFIX = "Keypad: "
+KEYPAD_ENTRY = re.compile(rf"(?<!\S){re.escape(KEYPAD_PREFIX)}[{re.escape(''.join(sorted(DTMF_DIGITS)))}]+(?!\S)")
 
 
 def keypad_text(digits: str) -> str:

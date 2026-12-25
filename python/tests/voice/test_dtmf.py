@@ -139,7 +139,7 @@ class TestConfig:
 def _voice_session(**kwargs: object) -> VoiceSession:
     agent = Agent(name="test_voice", model=TestModel(responses=["ok"]), tools=[])
     session = VoiceSession(agent=agent, stt=MockSTT(), tts=MockTTS(), turn_detector="heuristic", **kwargs)
-    session._call_seeded.set()  # as run() does
+    session._keypad_ready.release()  # as run() does
     return session
 
 

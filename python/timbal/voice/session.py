@@ -111,6 +111,7 @@ from .config import (
     validate_digit_readback_lengths,
     validate_pronunciations,
 )
+from .dtmf import DEFAULT_DTMF_TIMEOUT_SECS, KEYPAD_ENTRY, KEYPAD_PREFIX, KeypadBuffer
 from .entity_patience import (
     FLUX_PATIENCE_EOT_THRESHOLD,
     apply_entity_patience,
@@ -119,7 +120,6 @@ from .entity_patience import (
     entity_capture_with_held,
     repeats_held,
 )
-from .dtmf import DEFAULT_DTMF_TIMEOUT_SECS, KEYPAD_PREFIX, KeypadBuffer
 from .events import (
     AgentApproval,
     AgentInteraction,
@@ -997,21 +997,14 @@ _GOODBYE_MENTION_LEADS = frozenset(
 # will see you tomorrow", "la oferta vale hasta el lunes", "can I come in and see you tomorrow"), and it does
 # not end the call: a goodbye missed for it keeps the call up until the caller says one again, a false one
 # hangs up on a caller who is still talking. "sí" is left out: with its accent folded it is also "if".
-_CLOSING_WORDS = frozenset(
+_CLOSING_REPLIES = frozenset(
     _HANGUP_ACKS
     | _BACKCHANNEL_WORDS
     | _BACKCHANNEL_PHRASES
     | set(_FAREWELL_INTERJECTIONS)
-    | _FAREWELL_PHRASE_FORMS
-    | {"then", "for now", "for today"}
-    # Thanks, how much, and for what.
+    # Thanks.
     | {"thank u", "thx", "ta", "cheers", "many thanks", "much appreciated", "appreciate it", "appreciate that"}
     | {"i appreciate it", "really appreciate it", "i really appreciate it", "gracies", "merci"}
-    | {"so much", "very much", "a lot", "a million", "again", "muchas", "muchisimas", "moltes", "mil"}
-    | {"for calling", "for your help", "for all your help", "for the help", "for all the help", "for helping"}
-    | {"for helping me", "for your time", "for your patience", "for the info", "for the information"}
-    | {"for everything", "for that", "por todo", "por tu ayuda", "por su ayuda", "por la ayuda", "por llamar"}
-    | {"por tu tiempo", "por su tiempo", "per tot", "per l'ajuda", "per la teva ajuda", "per la seva ajuda"}
     # Done, and pleased with it.
     | {"that's all", "that is all", "thats all", "that's it", "that is it", "thats it", "that's everything"}
     | {"that is everything", "i'm done", "i am done", "im done", "i'm good", "i am good", "im good", "i'm fine"}
@@ -1046,12 +1039,23 @@ _CLOSING_WORDS = frozenset(
     | {"buenas noches", "buen fin de semana", "cuidate", "cuidese", "venga", "dale", "hala", "res mes"}
     | {"aixo es tot", "aixo era tot", "perfecte", "molt amable", "bon dia", "bona nit", "bona tarda"}
     | {"que vagi be", "doncs res", "vinga", "igualment", "una abracada"}
+) - {"si"}
+# A modifier or a form of address can accompany a closing, but cannot end the call on its own.
+_CLOSING_MODIFIERS = frozenset(
+    {"then", "for now", "for today"}
+    | {"so much", "very much", "a lot", "a million", "again", "muchas", "muchisimas", "moltes", "mil"}
+    | {"for calling", "for your help", "for all your help", "for the help", "for all the help", "for helping"}
+    | {"for helping me", "for your time", "for your patience", "for the info", "for the information"}
+    | {"for everything", "for that", "por todo", "por tu ayuda", "por su ayuda", "por la ayuda", "por llamar"}
+    | {"por tu tiempo", "por su tiempo", "per tot", "per l'ajuda", "per la teva ajuda", "per la seva ajuda"}
     # Who the caller is talking to.
     | {"mate", "man", "guys", "you guys", "buddy", "dude", "pal", "bro", "love", "love you", "dear", "hon"}
     | {"honey", "folks", "everyone", "everybody", "y'all", "you all", "sir", "ma'am", "maam", "madam", "miss"}
     | {"boss", "chief", "senor", "senora", "senorita", "guapa", "guapo", "carino", "tio", "tia", "chicos"}
     | {"chicas", "amigo", "amiga", "jefe", "hombre", "maja", "majo", "noi", "noia", "nois", "maco", "maca"}
-) - {"si"}
+)
+_CLOSING_REPLIES |= _CLOSING_MODIFIERS
+_CLOSING_WORDS = _CLOSING_REPLIES | _FAREWELL_PHRASE_FORMS
 # Closing words that may only lead into a farewell phrase: after it they open more words ("see you tomorrow
 # and ...", "hasta mañana, bueno ...").
 _CLOSING_LEAD_INS = frozenset(
@@ -1516,7 +1520,7 @@ def _hangup_utterance_kind(text: str) -> str:
     return "retract"
 
 
-def _answers_farewell(text: str, asked: str = "") -> bool:
+def _answers_farewell(text: str, asked: str = "", *, allow_wishes: bool = False) -> bool:
     """While a hangup is open, ``text`` is the caller answering the goodbye, not taking it back.
 
     An acknowledgement, another goodbye, or a partial of one ("Al", "Alri", "Oka"). A final that is
@@ -1526,9 +1530,15 @@ def _answers_farewell(text: str, asked: str = "") -> bool:
     answering: a farewell phrase that answers its question does not answer the goodbye
     (``_farewell_phrase_answers``).
     """
-    return (
-        bool(text.strip()) and _hangup_utterance_kind(text) != "retract" and not _farewell_phrase_answers(text, asked)
-    )
+    if not text.strip() or _farewell_phrase_answers(text, asked):
+        return False
+    if _hangup_utterance_kind(text) != "retract":
+        return True
+    # Live can finish on a reciprocal wish without another model turn. A question or a modifier alone keeps it open.
+    if not allow_wishes or "?" in text or "？" in text or _asks(asked):
+        return False
+    words = _normalize_spoken(text).split()
+    return _closing_words(words, _CLOSING_REPLIES) and not _closing_words(words, _CLOSING_MODIFIERS)
 
 
 def _farewell_phrase_answers(text: str, asked: str) -> bool:
@@ -1981,7 +1991,7 @@ class VoiceSession:
         self.dtmf_timeout_secs = dtmf_timeout_secs
         self._keypad: KeypadBuffer | None = None
         self._keypad_stopped = False
-        self._call_seeded = asyncio.Event()  # a turn before it would not know who is calling
+        self._keypad_ready = asyncio.Semaphore(0)  # admit entries in order once the caller context is ready
         self._turn_audio_playing_until = 0.0
         # Wall-clock cap for one agent turn. ``<= 0`` disables. On expiry the
         # session emits SessionError, speaks ``turn_timeout_fallback`` if no
@@ -2721,8 +2731,8 @@ class VoiceSession:
         return self._keypad.feed(digit)
 
     async def _submit_keypad(self, text: str) -> bool:
-        await self._call_seeded.wait()
-        return await self._start_typed_turn(text, finishes_held=True)
+        async with self._keypad_ready:
+            return await self._start_typed_turn(text, finishes_held=True)
 
     @contextlib.contextmanager
     def _as_the_call(self) -> Iterator[None]:
@@ -3306,8 +3316,8 @@ class VoiceSession:
         """
         if self._closed or self.listening or self._hangup_farewell_text:
             return
-        language = self._own_line_language()
-        if not language or language in ("auto", "multi"):
+        language = resolve_reply_language(None, self._own_line_language())
+        if not language:
             # The transcriber has reported none: the caller said a word or two at a time, or only used the keypad.
             said = " ".join(entry.text for entry in self._transcript[-8:] if entry.role == "assistant")
             language = written_language(said)
@@ -3382,10 +3392,10 @@ class VoiceSession:
         # The model decides to call this. Thanks, "vamos", and a new question
         # are not a goodbye, even when the transcript is wrong. A clear goodbye
         # still proceeds. An empty turn (tests, no caller text yet) is unchanged.
-        caller = (self._active_turn_user_text or "").strip()
+        # Only the agent knows what the keys mean. Still check any speech deferred alongside them.
+        caller = KEYPAD_ENTRY.sub("", self._active_turn_user_text or "").strip()
         asked = self._line_before_caller()
-        # Keys never read as a goodbye. What they stand for ("press 1 to end the call") is the agent's to know.
-        if caller and not caller.startswith(KEYPAD_PREFIX) and not _caller_ends_call(caller, asked):
+        if caller and not _caller_ends_call(caller, asked):
             answered = _farewell_phrase_answers(caller, asked)
             reason = "answers_question" if answered else "not_a_goodbye"
             logger.info("end_call_refused", reason=reason, text_preview=caller[:80])
@@ -4350,7 +4360,7 @@ class VoiceSession:
             # runnable.py reuse this context.
             await self._seed_call_context()
             self._session_context = contextvars.copy_context()
-            self._call_seeded.set()
+            self._keypad_ready.release()
             seed = self._seed_run_context()
             if seed is not None and seed.parent_id is not None and self._scheduler.head is None:
                 # Where turn one chains: another channel's turn admitted before it re-chains onto it.

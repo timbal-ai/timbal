@@ -206,6 +206,24 @@ async def test_a_key_while_the_call_connects_knows_who_is_calling():
     assert seen == ["+34111", "+34111"]
 
 
+async def test_keypad_entries_keep_their_order_across_startup():
+    class Connecting(DelayedMockSTT):
+        async def connect(self, config):
+            await super().connect(config)
+            press(session, "1#")
+            await asyncio.sleep(0)  # first entry is waiting for the caller context
+            press(session, "2#")  # second delivery is queued just as that context becomes ready
+
+    session, _, _ = _session(_Model("One.", "Two."), call_context={"user_number": "+34111"})
+    session.stt = stt = Connecting()
+
+    async def drive(events):
+        await _until(lambda: len([e for e in session.transcript if e.role == "user"]) == 2)
+
+    await _run(session, stt, drive)
+    assert [e.text for e in session.transcript if e.role == "user"] == ["Keypad: 1#", "Keypad: 2#"]
+
+
 async def test_press_1_to_end_the_call():
     async def end_call() -> str:
         return "Ending." if await current_voice_session().commit_hangup() else "Do not hang up. Keep helping."
@@ -222,14 +240,15 @@ async def test_press_1_to_end_the_call():
     await _run(session, stt, drive)
 
 
-async def test_the_goodbye_to_a_caller_who_only_typed():
+@pytest.mark.parametrize("hint", ["multi", "Multi", " auto "])
+async def test_the_goodbye_to_a_caller_who_only_typed(hint):
     """No transcriber reports the language of keys: the goodbye is in the agent's."""
 
     async def end_call() -> str:
         return "ok" if await current_voice_session().commit_hangup() else "no"
 
     greeting = "Hola, soy la recepción. ¿En qué puedo ayudarle?"
-    config = AudioInputConfig(language="multi")
+    config = AudioInputConfig(language=hint)
     model = _Model(_tool_call("end_call"), "")
     session, stt, tts = _session(model, tools=[Tool(handler=end_call)], greeting=greeting, audio_input=config)
 
@@ -265,6 +284,37 @@ async def test_two_entries_during_a_protected_tool_both_arrive():
 
     await _run(session, stt, drive)
     assert model.calls[-1][-1].collect_text() == "Keypad: 1# Keypad: 2#"
+
+
+async def test_a_spoken_correction_after_deferred_keys_prevents_hangup():
+    active, release = asyncio.Event(), asyncio.Event()
+    committed = []
+
+    async def lookup() -> str:
+        active.set()
+        await release.wait()
+        return "ok"
+
+    async def end_call() -> str:
+        committed.append(await current_voice_session().commit_hangup())
+        return "Ending." if committed[-1] else "Keep helping."
+
+    model = _Model(_tool_call("lookup"), "Done.", _tool_call("end_call", "c2"), "I'll stay.")
+    tools = [Tool(handler=lookup, interruption_mode="disable_during_tool"), Tool(handler=end_call)]
+    session, stt, _ = _session(model, tools=tools)
+
+    async def drive(events):
+        await stt.inject(says("Check my order please."))
+        await asyncio.wait_for(active.wait(), 5)
+        press(session, "1#")
+        await _until(lambda: "Keypad:" in session._deferred_user_text)
+        await stt.inject(says("No, wait, I need more help."))
+        await _until(lambda: "more help" in session._deferred_user_text)
+        release.set()
+        await _until(lambda: committed)
+        assert committed == [False] and not session.closed
+
+    await _run(session, stt, drive)
 
 
 async def test_an_entry_keeps_the_words_held_before_it():

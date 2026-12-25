@@ -48,6 +48,60 @@ async def test_question_before_the_keys_reaches_the_backend(monkeypatch):
         assert any("How much do I owe" in p for p in call.prompts)
 
 
+async def test_keypad_context_respects_the_custom_prompt():
+    def builder(session, delegation_id):
+        return "Look up the order."
+
+    async with Call(says, delegation_prompt=builder) as call:
+        call.model.put(user(" My account number is 271548.", 1000, 2000), agent_tx(" Enter order number.", 2200, 2700))
+        await until(lambda: len(call.session._fragments) == 2)
+        keys(call.session, "1#")
+        await until(call.said)
+        (prompt,) = call.prompts
+        assert "271548" not in prompt and "Look up the order." in prompt
+        assert prompt.count("Keypad: 1#") == 1
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_a_short_answer_after_the_keys_reaches_the_backend(late):
+    async with Call(says) as call:
+        keys(call.session, "1#")
+        await until(call.said)
+        call.model.put(agent_tx(" Should I book it?", 100, 900))
+        reply, request = user(" Yes.", 1010, 1180), delegation("confirm", 1190)
+        if late:
+            call.model.put(request)
+            await until(lambda: call.session._held_requests)
+            call.model.put(reply)
+        else:
+            call.model.put(reply, request)
+        await until(lambda: len(call.prompts) == 2)
+        assert "user: Yes." in call.prompts[-1]
+
+
+@pytest.mark.parametrize("timed", [True, False])
+async def test_a_held_echo_cannot_overtake_a_later_request(timed):
+    async def backend(session, prompt):
+        return "Order cancelled." if "cancel the order" in prompt else "Noted."
+
+    async with Call(backend, row_gap_ms=800, delegation_settle_ms=600) as call:
+        keys(call.session, "1#")
+        await until(call.said)
+        echo = delegation("echo", 100)
+        if not timed:
+            echo.pop("offset_ms")
+        call.model.put(echo)
+        await until(lambda: call.session._held_requests)
+        call.model.put(user(" Please cancel the order.", 300, 960))
+        if timed:
+            # This speech started after the echo. Even if its own request comes later, it belongs to that request.
+            await until(lambda: not call.session._held_requests)
+        call.model.put(delegation("real", 1000))
+        await until(lambda: not call.session._held_requests and len(call.said()) == 2)
+        assert call.said()[-1] == "Order cancelled."
+        assert len(call.prompts) == 2
+
+
 async def test_words_said_before_the_entry_do_not_silence_its_answer():
     async def backend(session, prompt):
         await asyncio.sleep(0.4)
@@ -125,6 +179,19 @@ async def test_answering_the_goodbye_lets_the_call_end(reply):
         call.model.put(audio(SPEECH), agent_tx(" ¡Adiós!", 3500, 3700))
         await asyncio.sleep(2.0)
         assert call.session.closed
+
+
+@pytest.mark.parametrize(
+    ("line", "reply"),
+    [("Dial two nine one four to confirm. Goodbye.", "Again."), ("¿Hasta qué día?", "Hasta el viernes.")],
+)
+async def test_a_request_or_an_answer_during_a_goodbye_keeps_the_call_open(line, reply):
+    async with Call(says) as call:
+        assert await hang_up(call, user(" Goodbye.", 1000, 1300), delegation("d1", 1300)) == [True]
+        await until(call.said)
+        call.model.put(audio(SPEECH), agent_tx(" " + line, 1400, 3200), user(" " + reply, 3300, 4600))
+        await until(lambda: call.session._end_call_task.done())
+        assert not call.session.closed
 
 
 async def test_notify_while_starting_keeps_the_caller(monkeypatch):
@@ -248,19 +315,25 @@ async def test_keys_being_typed(what):
         assert not any("Report" in p for p in call.prompts)
 
 
-async def test_an_ok_before_the_keys(monkeypatch):
+@pytest.mark.parametrize("late", [False, True])
+async def test_an_ok_before_the_keys(late):
     async def backend(session, prompt):
         await asyncio.sleep(0.5)
         return "Order 4521 ships today."
 
     async with Call(backend) as call:
-        call.model.put(user(" Vale.", 1000, 1300))
-        await until(lambda: call.session._fragments)
-        await asyncio.sleep(0.3)
+        call.session._generation_started_at -= 2
+        reply = user(" Vale.", 1000, 1300)
+        if not late:
+            call.model.put(reply)
+            await until(lambda: call.session._fragments)
         keys(call.session, "4521#")
-        await until(lambda: call.model.commands("session.thinking.append"))
+        await until(lambda: thinking(call))
         call.model.put(delegation("own", 3400))
-        await asyncio.sleep(2.0)
+        await until(lambda: call.session._held_requests)
+        if late:
+            call.model.put(reply)
+        await until(lambda: not call.session._held_requests and call.said())
         assert len(call.prompts) == 1
 
 

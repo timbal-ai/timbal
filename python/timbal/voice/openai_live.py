@@ -99,7 +99,7 @@ from .live_language import live_language_rule
 from .metrics import TurnMetrics, TurnMetricsEvent
 from .prompt import LIVE_TOOL_LIMIT, VOICE_TOOL_GUIDANCE, compose_voice_system_prompt, live_tool_line
 from .providers import AudioInputConfig, AudioOutputConfig
-from .session import _CLOSING_WORDS, VoiceSession, _answers_farewell, _caller_ends_call, _closing_words
+from .session import VoiceSession, _answers_farewell, _caller_ends_call
 from .turn_detection import (
     _LEADING_INTERRUPT,
     _ends_unfinished,
@@ -956,7 +956,7 @@ class LiveSession:
         self._last_voice_request: str | None = None
         self._last_delegation_fragment_idx = 0
         self._typed_fragment_idx = 0  # how much of the conversation the last keypad entry's prompt had
-        self._prompt_end: int | None = None
+        self._prompt_window: tuple[int, int] | None = None
         self._last_run_context: RunContext | None = None
         self._session_context: contextvars.Context | None = None
         self._keypad_ready = asyncio.Semaphore(0)
@@ -1072,8 +1072,8 @@ class LiveSession:
         The caller's rows are not given again: what the previous snapshot held
         of them was that delegation's request.
         """
-        cut = self._last_delegation_fragment_idx
-        window = self._fragments[cut : self._prompt_end]
+        cut, end = self._prompt_window or (self._last_delegation_fragment_idx, len(self._fragments))
+        window = self._fragments[cut:end]
         return self._timeline_rows(self._assistant_row_before(cut, window) + window)
 
     def _assistant_row_before(self, cut: int, window: list[TranscriptFragment]) -> list[TranscriptFragment]:
@@ -1460,7 +1460,8 @@ class LiveSession:
             self._transcript_starts.insert(idx, began)
             self._transcript.insert(idx, TranscriptEntry(role="user", text=text))
             self._taps += 1
-            self._start_delegation(f"keypad_{self._taps}", now_ms, prompt=self._typed_prompt(text))
+            did = f"keypad_{self._taps}"
+            self._start_delegation(did, now_ms, prompt=self._typed_prompt(did, text))
         if self._connected.is_set():
             await self._keypad_context(text)
         return True
@@ -1472,16 +1473,23 @@ class LiveSession:
             return None
         return int((time.monotonic() - self._generation_started_at) * 1000)
 
-    def _typed_prompt(self, text: str) -> str:
+    def _typed_prompt(self, delegation_id: str, text: str) -> str:
         """A keypad entry, with what was said since the agent last heard of the call: "your order number?" was
         asked by the voice model, and without it the digits mean nothing. The next spoken request has it too."""
         cut, self._typed_fragment_idx = self._typed_fragment_idx, len(self._fragments)
         cut = max(cut, self._last_delegation_fragment_idx)
-        window = self._fragments[cut:]
-        rows = [r for r in self._timeline_rows(self._assistant_row_before(cut, window) + window) if r.delta]
-        if not rows:
+        if not any(f.delta.strip() for f in self._fragments[cut:]):
             return text
-        return _DELEGATION_PREAMBLE + "\n\n" + "\n".join([*_conversation(rows), f"user: {text}"])
+        context = self._build_prompt(delegation_id, cut, self._typed_fragment_idx)
+        return f"{context}\nuser: {text}" if context else text
+
+    def _build_prompt(self, delegation_id: str, start: int, end: int) -> str:
+        """Both keypad and spoken requests give the configured builder just their slice of the transcript."""
+        self._prompt_window = (start, end)
+        try:
+            return self.delegation_prompt(self, delegation_id)
+        finally:
+            self._prompt_window = None
 
     def _caller_typing(self) -> bool:
         """The caller is in the middle of a keypad entry, which counts as speaking."""
@@ -1495,32 +1503,38 @@ class LiveSession:
         with contextlib.suppress(Exception):
             await self.context(note)
 
-    def _untold_words(self) -> str | None:
-        """What the caller said that the backend has not had: no request took it, nor a keypad entry's prompt."""
-        return self._substantive_speech(max(self._last_delegation_fragment_idx, self._typed_fragment_idx))
+    def _has_untold_words(self, offset_ms: int | None) -> bool:
+        """Did the caller speak between the entry and this request? Even one word can answer a question."""
+        start = max(self._last_delegation_fragment_idx, self._typed_fragment_idx)
+        # Compare on the session clock. Speech from before the entry can be transcribed after it.
+        entry_ms = 0
+        if self._entry_told_at is not None and self._generation_started_at is not None:
+            entry_ms = int((self._entry_told_at - self._generation_started_at) * 1000)
+        for f in self._fragments[start:]:
+            if f.role != "user" or f.generation != self._generation or not f.delta.strip():
+                continue
+            if (not f.end_ms or f.end_ms > entry_ms) and (offset_ms is None or f.start_ms <= offset_ms):
+                return True
+        return False
 
-    def _asked_after_an_entry(self) -> bool:
-        """A request that comes now follows something typed or tapped, and brings the backend nothing it lacks."""
+    def _asked_after_an_entry(self, offset_ms: int | None) -> bool:
         return (
             self._entry_told_at is not None
             and time.monotonic() - self._entry_told_at < _ENTRY_ECHO_SECS
-            and self._untold_words() is None
+            and not self._has_untold_words(offset_ms)
         )
 
-    async def _hold_request(self, delegation_id: str, offset_ms: int | None) -> None:
-        """Start the request once the caller's words for it arrive, or answer it quietly when there are none.
-
-        The backend has the entry already. Taken for a new request, this one would make the answer to the entry
-        stale, run the agent a second time, and call off a hangup the entry asked for.
-        """
-        generation = self._generation
-        give_up = time.monotonic() + _CALLER_TRANSCRIPT_LAG_SECS
-        while self._untold_words() is None and time.monotonic() < give_up:
-            await asyncio.sleep(0.05)
-        if self._closed or self._generation != generation:
-            return  # the socket that asked is gone
-        if self._untold_words() is not None:
-            self._start_delegation(delegation_id, offset_ms)
+    async def _hold_request(self, delegation_id: str, offset_ms: int | None, generation: int, seq: int) -> None:
+        """Give a late transcript time to arrive. An empty echo must never overtake a newer request."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(_CALLER_TRANSCRIPT_LAG_SECS):
+                while not self._closed and generation == self._generation and seq == len(self._delegations):
+                    if self._has_untold_words(offset_ms):
+                        self._start_delegation(delegation_id, offset_ms)
+                        return
+                    self._user_fragment_seen.clear()
+                    await self._user_fragment_seen.wait()
+        if self._closed or generation != self._generation:
             return
         logger.info("openai_live_request_without_words", delegation_id=delegation_id)
         with contextlib.suppress(Exception):
@@ -1528,8 +1542,8 @@ class LiveSession:
                 {
                     "type": "session.thinking.append",
                     "delegation_id": delegation_id,
-                    "content": "The backend already has what the caller typed or tapped, and its answer comes by "
-                    "itself. The caller said nothing else. If they did ask for something else, delegate again.",
+                    "content": "The backend already has the entry. This request has no additional caller words. "
+                    "If the caller has an unanswered request, delegate again.",
                 }
             )
 
@@ -1625,10 +1639,7 @@ class LiveSession:
         if not text:
             return False
         lines = [row.delta for row in self._timeline_rows(self._fragments) if row.role == "assistant"]
-        if _answers_farewell(text, lines[-1] if lines else ""):
-            return False
-        # "Igualmente, gracias.", "Thank you very much.": nothing here starts a turn that would hang up later.
-        if "?" not in text and _closing_words(_normalize_spoken(text).split(), _CLOSING_WORDS):
+        if _answers_farewell(text, lines[-1] if lines else "", allow_wishes=True):
             return False
         self._log_words("end_call_refused", {"text_preview": text[:80]}, reason="caller_spoke")
         return True
@@ -2059,12 +2070,14 @@ class LiveSession:
                 # beyond surfacing it. Nested ``response.event`` envelopes follow.
                 await self._emit(DelegationCreated(delegation_id=did, prompt=""))
                 return
-            if self._asked_after_an_entry():
-                held = asyncio.create_task(self._hold_request(did, ev.get("offset_ms")), name="live-held-request")
+            offset = ev.get("offset_ms")
+            if self._asked_after_an_entry(offset):
+                waiting = self._hold_request(did, offset, self._generation, len(self._delegations))
+                held = asyncio.create_task(waiting, name="live-held-request")
                 self._held_requests.add(held)
                 held.add_done_callback(self._held_requests.discard)
             else:
-                self._start_delegation(did, ev.get("offset_ms"))
+                self._start_delegation(did, offset)
         elif typ == "response.event":
             inner = (ev.get("event") or {}).get("type", "")
             if inner == "response.output_text.delta":
@@ -2294,11 +2307,7 @@ class LiveSession:
                 # Include delayed words up to the next caller utterance, even
                 # when several requests queued before the backend became free.
                 end = self._prompt_boundary(rec)
-                self._prompt_end = end
-                try:
-                    prompt = self.delegation_prompt(self, delegation_id)
-                finally:
-                    self._prompt_end = None
+                prompt = self._build_prompt(delegation_id, self._last_delegation_fragment_idx, end)
                 self._last_delegation_fragment_idx = end
             else:
                 # A tap's prompt contains no speech and must not consume any.
