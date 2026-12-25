@@ -182,6 +182,7 @@ On LiveKit SIP, Twilio, and Telnyx calls, the digits a caller presses reach the 
 agent = Agent(
     name="orders",
     model="anthropic/claude-sonnet-5-6",
+    max_tokens=1024,
     system_prompt=(
         "Callers can type their order number. It reaches you as `Keypad: 4521#`: the digits are the number, "
         "and # only ends it. Read the digits back one by one before you look the order up."
