@@ -706,3 +706,26 @@ async def test_a_goodbye_cut_short_does_not_come_out_later(monkeypatch: pytest.M
         assert line.session.transcript[-1].text == expected and not line.session.closed
 
     await _run(line.session, line.stt, drive)
+
+
+@pytest.mark.parametrize("blips", [1, 3])
+async def test_a_connection_that_fails_is_tried_again(monkeypatch, blips: int) -> None:
+    """One lost hang-up leaves the line open. The session carries out each ``request_id`` once."""
+    asked: list[str] = []
+
+    async def platform(request: httpx.Request) -> httpx.Response:
+        asked.append(json.loads(request.content)["args"]["request_id"])
+        if len(asked) <= blips:
+            raise httpx.ReadError("connection reset")
+        return httpx.Response(200, json={"result": True})
+
+    client = lambda: httpx.AsyncClient(transport=httpx.MockTransport(platform))  # noqa: E731
+    monkeypatch.setattr(remote_session, "_http_client", client)
+    monkeypatch.setattr(remote_session, "_RETRY_SECS", 0.01)
+    session = RemoteVoiceSession(CallControl(**CONTROL))
+    if blips == 1:
+        assert await session.refuse_recording() is True
+    else:
+        with pytest.raises(RuntimeError, match="no answer from the platform"):
+            await session.refuse_recording()
+    assert len(asked) == min(blips + 1, 3) and len(set(asked)) == 1

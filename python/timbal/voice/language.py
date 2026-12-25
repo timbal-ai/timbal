@@ -98,6 +98,34 @@ def normalize_language_tag(code: str | None) -> str | None:
     return tag
 
 
+# Everyday words of the languages the session has a goodbye in, to tell which one a line is written in.
+_EVERYDAY = {
+    "ca": "el la els les de que i en un una per amb és són què com vostè gràcies hola molt més sí adéu bon dia puc pot "
+    "ajudar té seu seva teu teva això ara necessita alguna digui",
+    "de": "der die das den und in ein eine für mit ihr ihre sie ist ich kann danke hallo wie sehr nicht guten tag was "
+    "auf wiederhören ihnen helfen bitte noch etwas haben",
+    "en": "the a an of to and in is are you your can could i for on with how what do need else anything help thank "
+    "thanks hello good please goodbye it have this that",
+    "es": "el la los las de que y en un una por para con es son qué cómo usted gracias hola muy más sí adiós buenos días "
+    "puedo puede ayudarle ayudarte tiene su tu esto ahora necesita algo dígame soy",
+    "fr": "le la les de et en un une pour avec votre vous est je puis peux merci bonjour comment très au revoir aider "
+    "avez besoin que quoi autre chose ce il",
+    "it": "il la i le gli di che e in un una per con suo sua lei è posso grazie ciao come molto più buongiorno aiutarla "
+    "aiutarti ha bisogno altro qualcosa sono arrivederci",
+    "pt": "o a os as de que e em um uma para com seu sua você é posso obrigado obrigada olá como muito mais não bom dia "
+    "ajudar tem precisa alguma algo isso agora adeus sou",
+}
+_EVERYDAY_WORDS = {language: frozenset(words.split()) for language, words in _EVERYDAY.items()}
+
+
+def written_language(text: str) -> str | None:
+    """The language ``text`` is written in, among those of :data:`_EVERYDAY`. ``None`` unless one stands out."""
+    words = re.findall(r"[^\W\d_]+", text.casefold())
+    scores = sorted(((sum(w in known for w in words), language) for language, known in _EVERYDAY_WORDS.items()))
+    (second, _), (best, language) = scores[-2:]
+    return language if best >= 3 and best >= 1.4 * second else None
+
+
 # Language 2–3, optional script of 4 letters, optional region of 2 letters or 3 digits.
 # Well-formed only. This is not an IANA registry check: ``tlh`` is accepted, ``english`` is not.
 _REPLY_TAG = re.compile(r"^[a-z]{2,3}(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|[0-9]{3}))?$")

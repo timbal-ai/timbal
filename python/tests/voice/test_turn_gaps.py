@@ -15,7 +15,7 @@ from timbal.core.test_model import TestModel
 from timbal.voice import AudioInputConfig, SessionStarted, TranscriptEvent, VoiceConfig, VoiceSession
 from timbal.voice._heard import UnheardTail
 from timbal.voice.deepgram import DeepgramFluxSTT
-from timbal.voice.language import parse_reply_language, resolve_reply_language
+from timbal.voice.language import parse_reply_language, resolve_reply_language, written_language
 from timbal.voice.session import _hangup_utterance_kind, false_interrupt_followup
 from timbal.voice.speculative import documented_speculative_preset
 
@@ -33,6 +33,28 @@ def test_reply_language_unset_still_follows_the_stt_hint() -> None:
 def test_a_transcriber_that_detects_the_language_pins_no_reply(detected: str) -> None:
     assert resolve_reply_language(None, detected) is None
     assert resolve_reply_language("ca", detected) == "ca"
+
+
+@pytest.mark.parametrize(
+    ("language", "line"),
+    [
+        ("es", "Hola, soy la recepción de pruebas. ¿En qué puedo ayudarle?"),
+        ("es", "Su cita es el lunes a las diez. ¿Necesita algo más?"),
+        ("ca", "Hola, en què el puc ajudar?"),
+        ("ca", "La seva cita és dilluns a les deu. Necessita alguna cosa més?"),
+        ("en", "Hello, how can I help you today?"),
+        ("fr", "Bonjour, comment puis-je vous aider ?"),
+        ("de", "Guten Tag, wie kann ich Ihnen helfen?"),
+        ("it", "Buongiorno, come posso aiutarla? Ha bisogno di qualcosa?"),
+        ("pt", "Olá, bom dia. Como posso ajudar você?"),
+        (None, "Goedemiddag, waarmee kan ik u van dienst zijn?"),
+        (None, "Dzień dobry, w czym mogę pomóc?"),
+        (None, "OK."),
+        (None, ""),
+    ],
+)
+def test_the_language_a_line_is_written_in(language: str | None, line: str) -> None:
+    assert written_language(line) == language
 
 
 def test_follow_and_a_tag_do_not_rewrite_the_hint() -> None:
