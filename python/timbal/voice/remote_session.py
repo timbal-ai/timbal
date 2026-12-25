@@ -30,6 +30,9 @@ _TIMEOUT_SECS = 20.0
 #: The longest a request can take: a hang-up is decided once the goodbye has played (up to ``END_CALL_MAX_WAIT_SECS``)
 #: and the window has passed. It is asked for again while it is pending (``timbal.server.session_requests``).
 _MAX_SECS = HANGUP_GRACE_MAX_SECS + 45.0
+# A connection that fails is tried again this often: one lost hang-up leaves the line open.
+_RETRIES = 2
+_RETRY_SECS = 0.3
 
 
 def _http_client() -> Any:
@@ -126,15 +129,21 @@ class RemoteVoiceSession:
         url, headers = _endpoint(self._control)
         given = {name: value for name, value in args.items() if value is not None}
         body = {"method": method, "args": {**given, "request_id": uuid.uuid4().hex}}
-        give_up = time.monotonic() + _MAX_SECS
-        try:
-            async with _http_client() as client:
-                while time.monotonic() < give_up:
-                    result = self._read(method, await client.post(url, json=body, headers=headers))
-                    if result != {"pending": True}:
-                        return result
-        except httpx.HTTPError as e:
-            raise RuntimeError(f"{method}: no answer from the platform ({type(e).__name__}).") from e
+        give_up, failures = time.monotonic() + _MAX_SECS, 0
+        async with _http_client() as client:
+            while time.monotonic() < give_up:
+                try:
+                    response = await client.post(url, json=body, headers=headers)
+                except httpx.HTTPError as e:
+                    failures += 1
+                    if failures > _RETRIES or not isinstance(e, httpx.TransportError):
+                        raise RuntimeError(f"{method}: no answer from the platform ({type(e).__name__}).") from e
+                    # Asking again is safe: the session carries out each ``request_id`` once.
+                    await asyncio.sleep(_RETRY_SECS * failures)
+                    continue
+                result = self._read(method, response)
+                if result != {"pending": True}:
+                    return result
         raise RuntimeError(f"{method}: the session did not finish in time.")
 
     @staticmethod

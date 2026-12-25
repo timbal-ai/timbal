@@ -26,9 +26,13 @@ DEFAULT_DTMF_TIMEOUT_SECS = 1.5
 MAX_KEYPAD_DIGITS = 32
 
 
+#: What an entry starts with. The log filter knows it too (``timbal.logs``).
+KEYPAD_PREFIX = "Keypad: "
+
+
 def keypad_text(digits: str) -> str:
     """How a keypad entry reads in the conversation."""
-    return f"Keypad: {digits}"
+    return f"{KEYPAD_PREFIX}{digits}"
 
 
 class KeypadBuffer:

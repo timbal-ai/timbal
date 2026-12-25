@@ -99,7 +99,7 @@ from .live_language import live_language_rule
 from .metrics import TurnMetrics, TurnMetricsEvent
 from .prompt import LIVE_TOOL_LIMIT, VOICE_TOOL_GUIDANCE, compose_voice_system_prompt, live_tool_line
 from .providers import AudioInputConfig, AudioOutputConfig
-from .session import VoiceSession, _answers_farewell, _caller_ends_call
+from .session import _CLOSING_WORDS, VoiceSession, _answers_farewell, _caller_ends_call, _closing_words
 from .turn_detection import (
     _LEADING_INTERRUPT,
     _ends_unfinished,
@@ -1289,7 +1289,8 @@ class LiveSession:
         return event
 
     def _watch_events(self) -> None:
-        waiting = self._run_started and not self._closed and self._events_to_say()
+        # Not before the call's identity is in place: a turn's memory starts from it.
+        waiting = self._session_context is not None and not self._closed and self._events_to_say()
         if waiting and (self._event_watch is None or self._event_watch.done()):
             self._event_watch = asyncio.create_task(self._say_events(), name="live-events")
 
@@ -1385,11 +1386,13 @@ class LiveSession:
             logger.warning("voice_language_not_sent", language=tag, error=str(e), pipeline="live")
         return True
 
-    async def _sync_language(self, sent: str | None) -> None:
-        """Catch up with language changes made while opening the socket or sending an instruction."""
+    async def _sync_language(self, sent: str | None) -> str | None:
+        """Catch up with language changes made while opening the socket or sending an instruction. Returns the
+        line the voice model has."""
         while self._language_line is not None and self._language_line != sent:
             sent = self._language_line
             await self.instruct(sent)
+        return sent
 
     def _language_items(self) -> list[dict[str, Any]]:
         if self._language_line is None:
@@ -1420,7 +1423,7 @@ class LiveSession:
         if callable(answer) and interaction_id:
             answer(interaction_id=interaction_id, value=text, run_id=run_id)
         self._taps += 1
-        self._start_delegation(f"app_answer_{self._taps}", None, prompt=text)
+        self._start_delegation(f"app_answer_{self._taps}", self._clock_ms(), prompt=text)
         await self._entry_context(f"The caller answered in the app: {text}")
         return True
 
@@ -1446,12 +1449,8 @@ class LiveSession:
         # reconnect has the clock stopped, after everything this connection heard.
         # Not sent as a caption: a late fragment of an earlier sentence revises the
         # last caller bubble, which would then be the keys.
-        now_ms = (
-            int((time.monotonic() - self._generation_started_at) * 1000)
-            if self._generation_started_at is not None
-            else sys.maxsize
-        )
-        began = (self._generation, now_ms)
+        now_ms = self._clock_ms()
+        began = (self._generation, sys.maxsize if now_ms is None else now_ms)
         # SIP can accept keys after prepare(), before run() seeds the caller.
         # One permit keeps entries in order across startup. Hang-up cancels waiters.
         async with self._keypad_ready:
@@ -1461,10 +1460,17 @@ class LiveSession:
             self._transcript_starts.insert(idx, began)
             self._transcript.insert(idx, TranscriptEntry(role="user", text=text))
             self._taps += 1
-            self._start_delegation(f"keypad_{self._taps}", None, prompt=self._typed_prompt(text))
+            self._start_delegation(f"keypad_{self._taps}", now_ms, prompt=self._typed_prompt(text))
         if self._connected.is_set():
             await self._keypad_context(text)
         return True
+
+    def _clock_ms(self) -> int | None:
+        """Now, on this connection's clock. A typed or tapped request has it, as a spoken one does: what the caller
+        said up to then, transcribed later, is not something new. None while a reconnect has the clock stopped."""
+        if self._generation_started_at is None:
+            return None
+        return int((time.monotonic() - self._generation_started_at) * 1000)
 
     def _typed_prompt(self, text: str) -> str:
         """A keypad entry, with what was said since the agent last heard of the call: "your order number?" was
@@ -1489,13 +1495,16 @@ class LiveSession:
         with contextlib.suppress(Exception):
             await self.context(note)
 
+    def _untold_words(self) -> str | None:
+        """What the caller said that the backend has not had: no request took it, nor a keypad entry's prompt."""
+        return self._substantive_speech(max(self._last_delegation_fragment_idx, self._typed_fragment_idx))
+
     def _asked_after_an_entry(self) -> bool:
-        """A request that comes now follows something typed or tapped, and the caller has not just spoken."""
-        now = time.monotonic()
+        """A request that comes now follows something typed or tapped, and brings the backend nothing it lacks."""
         return (
             self._entry_told_at is not None
-            and now - self._entry_told_at < _ENTRY_ECHO_SECS
-            and (self._user_fragment_at is None or now - self._user_fragment_at >= _ENTRY_ECHO_SECS)
+            and time.monotonic() - self._entry_told_at < _ENTRY_ECHO_SECS
+            and self._untold_words() is None
         )
 
     async def _hold_request(self, delegation_id: str, offset_ms: int | None) -> None:
@@ -1504,13 +1513,13 @@ class LiveSession:
         The backend has the entry already. Taken for a new request, this one would make the answer to the entry
         stale, run the agent a second time, and call off a hangup the entry asked for.
         """
-        generation, heard = self._generation, self._user_fragment_at
+        generation = self._generation
         give_up = time.monotonic() + _CALLER_TRANSCRIPT_LAG_SECS
-        while self._user_fragment_at == heard and time.monotonic() < give_up:
+        while self._untold_words() is None and time.monotonic() < give_up:
             await asyncio.sleep(0.05)
         if self._closed or self._generation != generation:
             return  # the socket that asked is gone
-        if self._user_fragment_at != heard:
+        if self._untold_words() is not None:
             self._start_delegation(delegation_id, offset_ms)
             return
         logger.info("openai_live_request_without_words", delegation_id=delegation_id)
@@ -1544,7 +1553,9 @@ class LiveSession:
 
     def _hang_up(self, grace: float, request: dict[str, Any] | None, *, words_from: int | None = None) -> None:
         logger.info("end_call_requested", grace_secs=grace, pipeline="live")
-        self._leave_after = request["seq"] if request else len(self._delegations) - 1
+        # ``commit_hangup`` (``words_from``) has checked that nothing but events came after its request.
+        newest = request is None or words_from is not None
+        self._leave_after = len(self._delegations) - 1 if newest else request["seq"]
         self._end_call_task = asyncio.create_task(
             self._leave_when_heard(grace, hangup_request=request, words_from=words_from), name="live-end-call"
         )
@@ -1572,7 +1583,7 @@ class LiveSession:
             if request is None or request["from_app"]:
                 break  # nobody said anything to ask for this: an event, a tap
             await asyncio.sleep(0.05)
-        if self._closed:
+        if self._closed or (request is not None and self._asked_since(request)):
             return False
         start = len(self._fragments)
         if self._hangup_refused(request, start, words):
@@ -1607,7 +1618,7 @@ class LiveSession:
         if request is not None and not request["from_app"]:
             said, asked = words
             if said and not _caller_ends_call(said, asked):
-                logger.info("end_call_refused", reason="not_a_goodbye", text_preview=said[:80], pipeline="live")
+                self._log_words("end_call_refused", {"text_preview": said[:80]}, reason="not_a_goodbye")
                 return True
             start = self._new_speech_start(request)
         text = _tidy_row_text("".join(f.delta for f in self._fragments[start:] if f.role == "user"))
@@ -1616,7 +1627,10 @@ class LiveSession:
         lines = [row.delta for row in self._timeline_rows(self._fragments) if row.role == "assistant"]
         if _answers_farewell(text, lines[-1] if lines else ""):
             return False
-        logger.info("end_call_refused", reason="caller_spoke", text_preview=text[:80], pipeline="live")
+        # "Igualmente, gracias.", "Thank you very much.": nothing here starts a turn that would hang up later.
+        if "?" not in text and _closing_words(_normalize_spoken(text).split(), _CLOSING_WORDS):
+            return False
+        self._log_words("end_call_refused", {"text_preview": text[:80]}, reason="caller_spoke")
         return True
 
     @property
@@ -1684,7 +1698,10 @@ class LiveSession:
     def superseded(self, run_id: str, _call_id: str | None = None) -> bool:
         """The caller has asked for something else since the request ``run_id`` answers. See ``VoiceSession``."""
         asked = self._request_for_run(run_id)
-        return asked is not None and any(r["seq"] > asked["seq"] and not r["event"] for r in self._delegations.values())
+        return asked is not None and self._asked_since(asked)
+
+    def _asked_since(self, request: dict[str, Any]) -> bool:
+        return any(r["seq"] > request["seq"] and not r["event"] for r in self._delegations.values())
 
     def _running_request(self) -> dict[str, Any] | None:
         # A tool can ask to leave after another request has already queued
@@ -1754,7 +1771,8 @@ class LiveSession:
                     finished = now - self._speech_at >= quiet_secs
                 else:
                     finished = now - handed_at >= _GOODBYE_START_SECS
-                if finished and not caller_active and not self._caller_typing():
+                # A held request may be "no, wait": its words are on their way.
+                if finished and not caller_active and not self._caller_typing() and not self._held_requests:
                     break
                 await asyncio.sleep(0.05)
             if self._closed:
@@ -1892,7 +1910,7 @@ class LiveSession:
             try:
                 line = self._language_line
                 started = await self.transport.reconnect(input=[*seed, *self._language_items()])
-                await self._sync_language(line)
+                line = await self._sync_language(line)
             except NotImplementedError:
                 await self._emit(SessionError(message="GPT-Live connection lost (transport cannot reconnect)"))
                 return False
@@ -1905,6 +1923,8 @@ class LiveSession:
             while not self._closed and seeded_rows < len(self._transcript):
                 await self._keypad_context(self._transcript[seeded_rows].text)
                 seeded_rows += 1
+            with contextlib.suppress(Exception):  # a socket that dropped again reconnects by itself
+                await self._sync_language(line)
             self.reconnects += 1
             self._generation += 1
             self._generation_started_at = time.monotonic()
@@ -2322,7 +2342,8 @@ class LiveSession:
                 logger.error("openai_live_delegation_failed", delegation_id=delegation_id, error=str(e), exc_info=True)
                 error = str(e)
                 text = "Something went wrong while handling that. Apologize briefly and offer to try again."
-            rec.update(run_id=run_id, backend_ms=round((time.monotonic() - t0) * 1000, 1))
+            # A run that timed out keeps its id: a tool of it can still ask for something.
+            rec.update(run_id=run_id or rec.get("run_id"), backend_ms=round((time.monotonic() - t0) * 1000, 1))
             if rec["event"] and error is not None:
                 # Nobody asked: there is no answer to miss, and an apology for it would come out of nowhere.
                 text, error = "", None if error == "empty" else error
@@ -2390,6 +2411,10 @@ class LiveSession:
         if any(o["seq"] > rec["seq"] for o in self._delegations.values()):
             return "a newer request was delegated after this one"
         return None
+
+    def _log_words(self, event: str, words: dict[str, Any], **fields: Any) -> None:
+        """Log ``event``, with ``words`` (they quote the caller) unless they refused to be recorded."""
+        logger.info(event, pipeline="live", **fields, **({} if self.recording_refused else words))
 
     def _substantive_speech(self, start: int) -> str | None:
         speech = "".join(f.delta for f in self._fragments[start:] if f.role == "user")
@@ -2664,7 +2689,7 @@ class LiveSession:
             typ = "session.commentary.append"
             chunks = split_for_append(text)
         elif self.stale_policy == "drop":
-            logger.info("openai_live_stale_result_dropped", delegation_id=delegation_id, reason=stale_reason)
+            self._log_words("openai_live_stale_result_dropped", {"reason": stale_reason}, delegation_id=delegation_id)
             return False
         else:
             typ = "session.thinking.append"
@@ -2673,7 +2698,7 @@ class LiveSession:
                 "Mention it only if it is still what the caller wants; otherwise stay with the current topic. Result: "
             )
             chunks = split_for_append(note + text)
-            logger.info("openai_live_stale_result_quiet", delegation_id=delegation_id, reason=stale_reason)
+            self._log_words("openai_live_stale_result_quiet", {"reason": stale_reason}, delegation_id=delegation_id)
         # A result landing mid-reconnect waits for the replacement session and
         # appends there. A send that dies mid-flight (socket dropped under us,
         # whether or not the reader has noticed yet) waits for the *next

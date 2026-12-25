@@ -197,7 +197,7 @@ agent = Agent(
 - **An entry interrupts the agent** once it is complete, as speech does.
 - **After a handover to a person**, only the caller's keys count. They go into the transcript and the agent does not answer them.
 
-The digits are in the transcript, in the agent's traces and in the server's log previews, like anything the caller says. The log line of each key press leaves the key out. On a call whose caller [refused the recording](/voice/recording#when-a-caller-refuses), the previews are left out too.
+The digits are in the transcript and in the agent's runs, including the run events in the log, like anything the caller says. The voice session's own log lines say that a key was pressed and leave out which one.
 
 ## Custom clients
 
