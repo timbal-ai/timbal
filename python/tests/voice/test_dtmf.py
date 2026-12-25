@@ -264,6 +264,24 @@ class TestTypingCountsAsSpeaking:
         assert [e.text for e in session.transcript] == ["My order number is Keypad: 4521#", "Found it."]
         assert len(model.calls) == 1
 
+    async def test_it_finishes_a_sentence_already_waiting_for_its_turn(self) -> None:
+        """The hold ran out while another turn was being settled, and the caller starts typing meanwhile."""
+        model = _Model("Found it.")
+        session, stt, tts = _session(model, dtmf_timeout_secs=0.4)
+        session.turn_detector = _Holds()
+
+        async def drive(_events: list) -> None:
+            await stt.inject(TranscriptEvent(type="committed", text="My order number is"))
+            await _until(lambda: session._caller.held_text)
+            async with session._user_turn_lock:
+                await asyncio.sleep(0.6)  # past the hold's 0.3 s
+                await _press(session, "4521#", 0.0)
+                await asyncio.sleep(0.05)
+            await _until(lambda: tts.synthesized_texts)
+
+        await _run(session, stt, drive)
+        assert [e.text for e in session.transcript] == ["My order number is Keypad: 4521#", "Found it."]
+
     async def test_live(self) -> None:
         """GPT-Live: a notice waits, and a goodbye does not drop the line half way through an entry."""
         prompts: list[str] = []

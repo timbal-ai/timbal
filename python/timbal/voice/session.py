@@ -6195,6 +6195,10 @@ class VoiceSession:
                 # woke and before we claim the turn.
                 if self._hold_task is not me or self._closed:
                     return
+                if self._caller_typing():
+                    # They began while this waited for the lock: the entry finishes the sentence, and takes it.
+                    self._start_hold_timer(0.1)
+                    return
                 held, held_segment = self._caller.held_text, self._caller.held_segment
                 self._caller.clear_hold()
                 self._hold_task = None
