@@ -147,6 +147,7 @@ from .language import (
     reply_language_instruction,
     resolve_reply_language,
     with_reply_language,
+    written_language,
 )
 from .listening import (
     DRAIN_SECS,
@@ -3305,7 +3306,12 @@ class VoiceSession:
         """
         if self._closed or self.listening or self._hangup_farewell_text:
             return
-        phrase = _hangup_farewell_phrase(self._own_line_language())
+        language = self._own_line_language()
+        if not language or language in ("auto", "multi"):
+            # The transcriber has reported none: the caller said a word or two at a time, or only used the keypad.
+            said = " ".join(entry.text for entry in self._transcript[-8:] if entry.role == "assistant")
+            language = written_language(said)
+        phrase = _hangup_farewell_phrase(language)
         self._hangup_farewell_text = phrase
         self._turn_assistant_text = f"{self._turn_assistant_text} {phrase}".strip()
         logger.info("hangup_farewell", phrase=phrase)

@@ -15,6 +15,7 @@ import pytest
 from timbal import Tool
 from timbal.state import get_run_context
 from timbal.voice import (
+    AudioInputConfig,
     ElevenLabsRealtimeSTT,
     EventTurnStarted,
     FillerConfig,
@@ -219,6 +220,26 @@ async def test_press_1_to_end_the_call():
         await _until(lambda: session.closed, 3)
 
     await _run(session, stt, drive)
+
+
+async def test_the_goodbye_to_a_caller_who_only_typed():
+    """No transcriber reports the language of keys: the goodbye is in the agent's."""
+
+    async def end_call() -> str:
+        return "ok" if await current_voice_session().commit_hangup() else "no"
+
+    greeting = "Hola, soy la recepción. ¿En qué puedo ayudarle?"
+    config = AudioInputConfig(language="multi")
+    model = _Model(_tool_call("end_call"), "")
+    session, stt, tts = _session(model, tools=[Tool(handler=end_call)], greeting=greeting, audio_input=config)
+
+    async def drive(events):
+        await _until(lambda: greeting in [e.text for e in session.transcript])
+        press(session, "9#")
+        await _until(lambda: session.closed, 4)
+
+    await _run(session, stt, drive)
+    assert tts.synthesized_texts[-1] == "Adiós."
 
 
 async def test_two_entries_during_a_protected_tool_both_arrive():
