@@ -26,6 +26,7 @@ Two layers:
 import asyncio
 import hashlib
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import httpx
 import structlog
@@ -167,6 +168,21 @@ def _truncate_stand_in(content: FileContent, text: str, action: Truncate) -> str
     )
 
 
+def track_history_file(ctx: Any, message: Message, file: File) -> None:
+    """Copies of the same historical message share notices without keeping discarded copies alive."""
+    history = ctx.__dict__.get("_history_files")
+    if history is None:
+        history = ctx.__dict__["_history_files"] = WeakKeyDictionary()
+    history.setdefault(message, {}).setdefault(file, None)
+
+
+def copy_history_files(source: Message, target: Message) -> None:
+    """Only compaction copies inherit the original message's file checks."""
+    ctx = get_run_context()
+    if ctx and (history := ctx.__dict__.get("_history_files")) and (files := history.get(source)):
+        history[target] = files
+
+
 async def load_attachments(messages: list[Message]) -> list[Message]:
     """Load concurrently. Replace missing history only in the model request, once per turn."""
     pending = [
@@ -187,16 +203,16 @@ async def load_attachments(messages: list[Message]) -> list[Message]:
         await asyncio.gather(*(file.load(client=client) for _, file in pending))
         return messages
 
-    async def load(message: Message, file: File) -> None:
-        key = (message, file)
-        if key not in history:
+    async def load(message: Message, file: File) -> TextContent | None:
+        files = history.get(message)
+        if not files or file not in files:
             await file.load(client=client)
-            return
-        if history[key] is not None:
-            return  # Already missing on a previous step of this turn.
+            return None
+        if files[file] is not None:
+            return files[file]  # Already missing on a previous step of this turn.
         try:
             await file.load(client=client)
-            return
+            return None
         except FileNotFoundError:
             if file.__source_scheme__ != "local_path":
                 raise
@@ -204,16 +220,18 @@ async def load_attachments(messages: list[Message]) -> list[Message]:
             # An unsuccessful signature refresh can be chained to the download error.
             if exc.response.status_code not in (404, 410) or exc.__cause__ is not None:
                 raise
-        history[key] = TextContent(text="[An attachment from a previous turn is unavailable.]")
+        files[file] = TextContent(text="[An attachment from a previous turn is unavailable.]")
+        return files[file]
 
-    await asyncio.gather(*(load(msg, file) for msg, file in pending))
-    if not any(history.values()):
+    if not any(await asyncio.gather(*(load(msg, file) for msg, file in pending))):
         return messages
     out = list(messages)
     for i, message in enumerate(messages):
+        if not (files := history.get(message)):
+            continue
         content = None
         for j, part in enumerate(message.content):
-            if isinstance(part, FileContent) and (notice := history.get((message, part.file))) is not None:
+            if isinstance(part, FileContent) and (notice := files.get(part.file)) is not None:
                 if content is None:
                     content = list(message.content)
                 content[j] = notice

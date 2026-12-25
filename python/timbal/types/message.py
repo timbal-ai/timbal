@@ -87,7 +87,7 @@ class Message:
             Background completion notices use ``{"source": "runtime", "kind": "..."}``.
     """
 
-    __slots__ = ("role", "content", "stop_reason", "_metadata", "_cached_dump", "_cached_dump_len")
+    __slots__ = ("role", "content", "stop_reason", "_metadata", "_cached_dump", "_cached_dump_len", "__weakref__")
 
     def __init__(
         self,

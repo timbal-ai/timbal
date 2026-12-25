@@ -12,6 +12,7 @@ from ..types.content import FileContent
 from ..types.message import Message
 from ..utils.serialization import _same_dump, invalidate_message_dump_caches
 from . import background_compaction, resume
+from .attachment_limit import track_history_file
 from .background_compaction import _live_fields
 from .context_usage import _estimate_tokens_from_memory, _measured_after_compaction, has_context_token_usage
 
@@ -172,7 +173,7 @@ async def assemble_history(
             # Only the parent can supply historical files. A new prompt can even reuse the same URL.
             for part in cleaned.content:
                 if isinstance(part, FileContent) and (not tail or msg is not tail[0]):
-                    ctx.__dict__.setdefault("_history_files", {})[cleaned, part.file] = None
+                    track_history_file(ctx, cleaned, part.file)
             merged.append(cleaned)
         elif len(merged) < covered:
             covered -= 1

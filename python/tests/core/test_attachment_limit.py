@@ -17,7 +17,7 @@ from timbal.core.attachment_limit import (
     attachment_text,
     bound_unfittable_attachments,
 )
-from timbal.core.memory_compaction import summarize
+from timbal.core.memory_compaction import keep_last_n_messages, summarize
 from timbal.core.models import get_context_window
 from timbal.core.test_model import TestModel
 from timbal.core.tool_result_offload import LocalOffloadStore, Spill, ToolResultLimit, Truncate
@@ -343,6 +343,63 @@ class TestHistoricalAttachments:
             again = await agent(prompt="try again", parent_id=turn.run_id).collect()
             assert again.status.code == "success", again.error
             assert requests[-1][0].content[1].file.read() == b"ok"
+
+    @pytest.mark.parametrize("limit", [None, 10_000])
+    async def test_inline_compaction_keeps_only_the_old_file_optional(self, monkeypatch, requests, limit):
+        from timbal.state import get_run_context
+
+        class Reattach(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                memory = get_run_context().current_span().memory
+                memory[-1].content.append(FileContent(file=memory[0].content[0].file))
+
+        file = File("https://example.test/gone.txt")
+        first = Agent(name="chat", model=TestModel(responses=["ok"]))
+        earlier = await first(prompt="earlier").collect()
+        parent = await first(prompt=_user(FileContent(file=file)), parent_id=earlier.run_id).collect()
+        assert parent.status.code == "success", parent.error
+        options = {
+            "name": "chat",
+            "model": "openai/gpt-4o",
+            "attachment_limit": limit,
+            "memory_compaction": keep_last_n_messages(3),
+            "memory_compaction_ratio": 0.0,
+        }
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: httpx.Response(404))) as client:
+            monkeypatch.setattr("timbal.core.llm.clients._get_file_client", lambda: client)
+            turn = await Agent(**options)(prompt="unrelated", parent_id=parent.run_id).collect()
+            assert turn.status.code == "success", turn.error
+            assert len(requests[0]) == 3 and "unavailable" in requests[0][0].collect_text()
+
+            # A resolver can also attach the historical file to the current prompt after compaction.
+            retry = await Reattach(**options)(prompt="read it", parent_id=parent.run_id).collect()
+            assert retry.status.code == "error" and "404" in str(retry.error)
+            assert len(requests) == 1
+
+    async def test_prepared_compaction_restores_a_deleted_local_file_as_history(self, monkeypatch, requests, tmp_path):
+        from timbal.core.agent import _PREPARING
+
+        monkeypatch.setattr(Agent, "_context_utilization", lambda _self, _model, messages, _usage: 0.05 * len(messages))
+        agent = Agent(
+            name="chat",
+            model="openai/gpt-4o",
+            memory_compaction=keep_last_n_messages(2),
+            memory_compaction_prepare_ratio=0.2,
+        )
+        earlier = await agent(prompt="earlier").collect()
+        item = _file(tmp_path, "upload.txt", "original")
+        parent = await agent(prompt=_user(item), parent_id=earlier.run_id).collect()
+        assert parent.status.code == "success", parent.error
+        if handoff := _PREPARING.get((parent.run_id, "chat")):
+            await handoff.stored
+        (tmp_path / "upload.txt").unlink()
+
+        monkeypatch.setattr(Agent, "_context_utilization", lambda *_args: 0.1)
+        turn = await agent(prompt="unrelated", parent_id=parent.run_id).collect()
+        assert turn.status.code == "success", turn.error
+        assert turn.usage.get("compaction:background") == 1
+        assert len(requests[-1]) == 3 and "unavailable" in requests[-1][0].collect_text()
 
     @pytest.mark.parametrize("limit", [None, 10_000])
     @pytest.mark.parametrize("status", [403, 408, 429, 503])
