@@ -21,9 +21,10 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from ..types.content import TextContent, ToolResultContent, ToolUseContent
+from ..types.content import FileContent, TextContent, ToolResultContent, ToolUseContent
 from ..types.message import Message
 from ..utils.serialization import _same_dump, dump, invalidate_message_dump_caches
+from .attachment_limit import copy_history_files, track_history_file
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -331,12 +332,17 @@ def _copy_block(block: Any) -> Any:
 def _isolated(message: Message) -> Message:
     """A copy a background compaction can change freely: its blocks are copied too (a strategy that edits one in
     place and then fails must not leave the edit in the live history). Files stay shared: copying one keeps it."""
-    return Message(
+    child = Message(
         role=message.role,
-        content=[_copy_block(block) for block in message.content],
+        content=[],
         stop_reason=message.stop_reason,
         metadata=copy.deepcopy(dict(message.metadata)) if message.metadata else None,
     )
+    for block in message.content:
+        child.content.append(_copy_block(block))
+        if isinstance(block, FileContent):
+            copy_history_files(message, child)
+    return child
 
 
 def isolated_history(message: Message) -> Message:
@@ -474,7 +480,12 @@ async def _adopt(
     if not await covers(stored, record, handoff):
         run_context.update_usage("compaction:prepared_stale", 1)
         return memory, None
-    compacted = [Message.validate(message) for message in record["memory"]]
+    compacted = [Message.validate(message, from_history=True) for message in record["memory"]]
+    # A deferred handoff can replace history after the turn has already assembled its first request.
+    for message in compacted:
+        for part in message.content:
+            if isinstance(part, FileContent):
+                track_history_file(run_context, message, part.file)
     return _join(compacted, memory[replace:]), record
 
 

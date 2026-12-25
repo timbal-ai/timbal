@@ -1,7 +1,6 @@
 """Model-string dispatch: fallback/TestModel short-circuits, client resolution,
 file loading, and per-API request dispatch through the shared retry loop."""
 
-import asyncio
 from functools import cache
 from typing import Any
 
@@ -11,10 +10,10 @@ from pydantic import BaseModel, SecretStr
 from ...state import get_call_id, get_or_create_run_context, get_run_context, set_billing_id
 from ...types.message import Message
 from ...utils import create_model_from_handler
-from ..attachment_limit import bound_unfittable_attachments
+from ..attachment_limit import bound_unfittable_attachments, load_attachments
 from ..runnable import Runnable
 from .chat_completions import prepare_chat_completions_request
-from .clients import _get_file_client, _resolve_client
+from .clients import _resolve_client
 from .effort import EffortAPI, EffortChange, map_reasoning_effort, requested_effort, served_model, without_effort
 from .messages import prepare_messages_request
 from .prompt_cache import PROMPT_CACHE_KEY_HEADER, SystemPrompt, session_prompt_cache_key
@@ -162,23 +161,7 @@ async def _llm_router(
 
     client, base_url = _resolve_client(provider, config, api_key, base_url, run_context)
 
-    # Eagerly load all unloaded file content (async, concurrent) before
-    # serialization.  This scan lives here — not inside to_*_input() — because:
-    #   1. gather() needs the full list upfront for concurrent downloads.
-    #   2. to_*_input() stays sync and pure (format conversion, no I/O).
-    # The double iteration (scan here + serialize in to_*_input) is intentional:
-    # content arrays are small (1-5 items) and the cost is negligible vs the
-    # network calls that follow.
-    from ...types.content import FileContent
-
-    _unloaded_files = [
-        c.file
-        for m in messages
-        for c in m.content
-        if isinstance(c, FileContent) and object.__getattribute__(c.file, "__fileobj__") is None
-    ]
-    if _unloaded_files:
-        await asyncio.gather(*(f.load(client=_get_file_client()) for f in _unloaded_files))
+    messages = await load_attachments(messages)
     # Bound attachments estimated to exceed this model's window, so a huge upload in
     # memory does not keep overflowing later requests.
     messages = bound_unfittable_attachments(messages, model)
