@@ -638,6 +638,42 @@ class TestPerSpanStorage:
         assert max(during) <= 4  # the finished span, its parent, a new sibling — not the whole run
         assert final >= 60  # the end writes every span once
 
+    async def test_compact_and_fallback_spans_match_the_full_trace(self, tmp_path):
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "spans.db")
+        ctx = _make_run_context(provider, "parent")
+        ctx._trace["c1"]._input_dump = {"text": "世界 🌍\n", "values": [True, None, 42]}
+        child = Span(path="test.step.child", call_id="c2", parent_call_id="c1", t0=1, t1=2)
+        child._input_dump = {"path": tmp_path}
+        ctx._trace["c2"] = child
+        await provider.put(ctx)
+
+        (blob,) = provider._db().conn.execute("SELECT spans FROM runs WHERE run_id = 'parent'").fetchone()
+        expected = json.loads(json.dumps(ctx._trace.model_dump(), default=str))
+        assert json.loads(blob) == expected
+        trace = await provider.get_strict(_make_run_context(provider, "child", parent_id="parent"))
+        assert [span.input for span in trace.as_records()] == [record["input"] for record in expected]
+
+    async def test_span_rows_preserve_exact_inputs_and_take_precedence_over_the_legacy_copy(self, tmp_path):
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "spans.db")
+        ctx = _make_run_context(provider, "parent", parent_id="earlier")
+        model_input = {"messages": [{"text": "🌍", "numbers": [2**95, 1.2345678901234567, 5e-324, -0.0]}]}
+        ctx._trace["c1"]._input_dump = model_input
+        ctx._trace["a"] = Span(path="test.step.child", call_id="a", parent_call_id="c1", t0=1, t1=2)
+        nested = "leaf"
+        for _ in range(250):
+            nested = [nested]
+        ctx._trace["a"]._input_dump = nested
+        await provider.put(ctx)
+        # Invalid UTF-8 makes the read fail if SQLite returns the redundant
+        # full-run copy to Python, even if the caller later discards it.
+        with provider._db().conn as conn:
+            conn.execute("UPDATE runs SET spans = CAST(X'80' AS TEXT) WHERE run_id = 'parent'")
+        trace = await provider.get_strict(_make_run_context(provider, "child", parent_id="parent"))
+        assert trace.parent_id == "earlier"
+        assert [span.call_id for span in trace.as_records()] == ["c1", "a"]
+        assert json.dumps(trace["c1"].input) == json.dumps(model_input)
+        assert trace["a"].input == nested
+
     def test_legacy_blob_rows_still_read(self, tmp_path):
         path = tmp_path / "legacy.db"
         conn = sqlite3.connect(str(path))

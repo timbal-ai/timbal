@@ -14,6 +14,7 @@ from ...types.message import Message
 from ...utils import transform_schema
 from .auto import AUTO_PROVIDER, auto_metadata
 from .prompt_cache import SystemPrompt, apply_openai_prompt_cache_key, openai_chat_system_message
+from .retry import _stream_factory
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -225,6 +226,7 @@ def prepare_chat_completions_request(
     # tools instead of letting dict.update clobber the generated list.
     provider_params = dict(provider_params)
     extra_tools = provider_params.pop("tools", None)
+    extra_headers = {**(provider_params.pop("extra_headers", None) or {}), **request_headers}
     # Pop the session key before update so Groq (no key; automatic prefix cache
     # on GPT-OSS only) never receives prompt_cache_key.
     apply_openai_prompt_cache_key(provider, chat_completions_kwargs, provider_params)
@@ -242,9 +244,6 @@ def prepare_chat_completions_request(
             existing = chat_completions_kwargs.get("metadata")
             chat_completions_kwargs["metadata"] = {**(existing if isinstance(existing, dict) else {}), **routing}
 
-    async def _create_stream():
-        res = await client.chat.completions.create(extra_headers=request_headers, **chat_completions_kwargs)
-        async for chunk in res:
-            yield chunk
-
-    return _create_stream, f"{provider} Chat Completions"
+    return _stream_factory(
+        client.chat.completions.create, extra_headers, chat_completions_kwargs
+    ), f"{provider} Chat Completions"

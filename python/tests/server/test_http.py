@@ -1,9 +1,11 @@
+import json
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
@@ -11,6 +13,12 @@ from timbal import __version__
 from timbal.server.http import create_app
 from timbal.server.jobs import JobStore, RunIdInUse
 from timbal.utils import ImportSpec
+
+
+def _stream_client(app) -> httpx.AsyncClient:
+    # Exercise the decoder from timbal[zstd]. Starlette's TestClient may use
+    # httpx2, whose optional zstd decoder is a separate dependency.
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
 
 
 class TestHttpScript:
@@ -316,6 +324,150 @@ class TestRunEventsEndpoint:
         )
         assert body["next_cursor"] == body["events"][-1]["seq"]
 
+    def test_sse_and_replay_share_one_snapshot_per_yield(self, tool_app, client):
+        # A producer may reuse a mutable object, even across yields in the
+        # same loop turn. Each sequence number must keep its own payload.
+        calls = []
+
+        class Event:
+            def model_dump(self, mode):
+                calls.append(mode)
+                return {"text": self.text}
+
+        async def stream(**_kwargs):
+            event = Event()
+            for text in ("héllo", "🌍"):
+                event.text = text
+                yield event
+            event.text = "changed"
+
+        tool_app.state.runnable = stream
+        response = client.post("/stream", json={"context": {"id": "snapshot"}})
+        expected = [{"text": "héllo"}, {"text": "🌍"}]
+        assert response.text == "".join(
+            f"id: {seq}\ndata: {json.dumps(data)}\n\n" for seq, data in enumerate(expected, 1)
+        )
+        events = client.get("/runs/snapshot/events").json()["events"]
+        assert events == [{"seq": seq, "data": data} for seq, data in enumerate(expected, 1)]
+        assert calls == ["json", "json"]
+
+    def test_bad_snapshot_marks_a_gap_and_does_not_abort_the_run(self, tool_app, client):
+        finished = []
+
+        class BadEvent:
+            def model_dump(self, mode):
+                assert mode == "json"
+                return {"unexpected": object()}
+
+        async def stream(**_kwargs):
+            yield _Tick(n=1)
+            yield BadEvent()
+            finished.append(True)
+            yield _Tick(n=3)
+
+        tool_app.state.runnable = stream
+        response = client.post("/stream", json={"context": {"id": "bad-event"}})
+        assert finished == [True]
+        assert "event: expired" in response.text
+        assert client.get("/runs/bad-event/events?after=1").json()["expired"]
+        tail = client.get("/runs/bad-event/events?after=2").json()
+        assert tail["done"] and not tail["expired"]
+        assert tail["events"] == [{"seq": 3, "data": {"n": 3}}]
+
+    @pytest.mark.parametrize("include_inputs", [True, False])
+    def test_output_inputs_are_a_per_reader_choice(self, tool_app, client, include_inputs):
+        class Event(BaseModel):
+            type: str
+            input: dict
+            output: dict
+
+        delta = {"type": "DELTA", "input": {"keep": True}, "output": {}}
+        output = {"type": "OUTPUT", "input": {"messages": ["🌍"]}, "output": {"input": "nested"}}
+
+        async def stream(**_kwargs):
+            yield Event(**delta)
+            yield Event(**output)
+
+        tool_app.state.runnable = stream
+        url = "/stream" if include_inputs else "/stream?include_inputs=false"
+        response = client.post(url, json={"context": {"id": "views"}})
+        compact = {"type": "OUTPUT", "output": {"input": "nested"}}
+        assert response.text == (
+            f"id: 1\ndata: {json.dumps(delta)}\n\nid: 2\ndata: {json.dumps(output if include_inputs else compact)}\n\n"
+        )
+        replay = "/runs/views/events"
+        tail = client.get(replay, params={"after": 1, "limit": 1, "include_inputs": False}).json()
+        assert tail["events"] == [{"seq": 2, "data": compact}]
+        assert tail["next_cursor"] == 2 and tail["done"] and not tail["expired"]
+        assert client.get(replay).json()["events"] == [{"seq": 1, "data": delta}, {"seq": 2, "data": output}]
+
+    def test_omitting_inputs_does_not_change_the_replay_budget(self, tool_app, client):
+        class Event(BaseModel):
+            type: str = "OUTPUT"
+            input: str = "x" * 2048
+
+        async def stream(**_kwargs):
+            yield Event()
+            yield Event()
+
+        tool_app.state.runnable = stream
+        tool_app.state.job_store = JobStore(max_bytes=1024)
+        client.post("/stream?include_inputs=false", json={"context": {"id": "oversized"}})
+        replay = "/runs/oversized/events"
+        assert client.get(replay, params={"include_inputs": False}).json()["expired"]
+        assert client.get(replay, params={"after": 1}).json()["events"] == [{"seq": 2, "data": Event().model_dump()}]
+
+    @pytest.mark.parametrize("url", ["/stream", "/stream?include_inputs=false", "/stream?compress=false"])
+    def test_stream_compression_is_opt_in(self, client, url):
+        response = client.post(url, json={"x": "hello"}, headers={"Accept-Encoding": "zstd"})
+        assert response.status_code == 200 and "content-encoding" not in response.headers
+        assert "id: 1\ndata: " in response.text
+
+    @pytest.mark.parametrize("encoding", ["*", "gzip, zstd;q=0", "zstd;q=0.1, identity", "zstd;q=bad", "x-zstd"])
+    def test_compression_requires_explicit_support(self, client, encoding):
+        response = client.post("/stream?compress=true", json={"x": "hello"}, headers={"Accept-Encoding": encoding})
+        assert response.status_code == 200 and "content-encoding" not in response.headers
+        assert "Accept-Encoding" in response.headers["vary"]
+
+    def test_no_optional_encoder_still_streams(self, client, monkeypatch):
+        monkeypatch.setitem(sys.modules, "zstandard", None)
+        response = client.post("/stream?compress=true", json={"x": "hello"}, headers={"Accept-Encoding": "zstd"})
+        assert "content-encoding" not in response.headers
+        assert "id: 1\ndata: " in response.text
+
+    @pytest.mark.parametrize("include_inputs", [True, False])
+    async def test_zstd_matches_full_replay(self, tool_app, include_inputs):
+        pytest.importorskip("zstandard")
+        async with _stream_client(tool_app) as client:
+            response = await client.post(
+                "/stream",
+                params={"compress": True, "include_inputs": include_inputs},
+                json={"x": "hello", "context": {"id": "encoded", "tool_policy": "read_only"}},
+                headers={"Accept-Encoding": "gzip, ZsTd; q=0.8"},
+            )
+            replay = await client.get("/runs/encoded/events")
+        assert response.headers["content-encoding"] == "zstd"
+        assert response.headers["x-timbal-tool-policy"] == "read_only"
+        assert "Accept-Encoding" in response.headers["vary"]
+        events = replay.json()["events"]
+        outputs = [e["data"] for e in events if e["data"]["type"] == "OUTPUT"]
+        assert outputs and outputs[-1]["input"]["x"] == "hello"
+        if not include_inputs:
+            for output in outputs:
+                del output["input"]
+        assert events and response.text == "".join(
+            f"id: {event['seq']}\ndata: {json.dumps(event['data'])}\n\n" for event in events
+        )
+
+    def test_replay_byte_limit_counts_the_sse_payload(self, tool_app, client):
+        payload_size = len(json.dumps({"n": 0}).encode())
+        tool_app.state.runnable = _burst
+        tool_app.state.job_store = JobStore(max_bytes=2 * payload_size)
+        client.post("/stream", json={"context": {"id": "byte-limit"}})
+        assert client.get("/runs/byte-limit/events?after=2").json()["expired"]
+        events = client.get("/runs/byte-limit/events?after=3").json()["events"]
+        assert events == [{"seq": 4, "data": {"n": 3}}, {"seq": 5, "data": {"n": 4}}]
+
     def test_a_cursor_returns_only_what_came_after_it(self, client):
         run_id = "resume-me"
         client.post("/stream", json={"x": "test input", "context": {"id": run_id}})
@@ -425,7 +577,7 @@ class _Tick(BaseModel):
     n: int
 
 
-async def _burst(**kwargs):
+async def _burst(**_kwargs):
     """Emits its whole run before a reader is ever scheduled.
 
     No awaits between yields, so the producer task drains to completion in one
@@ -449,13 +601,20 @@ class TestTruncationIsAnnounced:
         app.state.job_store = JobStore(max_events=1)
         return app
 
-    def test_a_stream_the_log_outran_says_so(self, burst_app):
-        client = TestClient(burst_app)
-
-        body = client.post("/stream", json={"context": {"id": "outrun-stream"}}).text
-
-        assert "event: expired" in body
-        assert '"expired": true' in body
+    @pytest.mark.parametrize("compress", [False, True])
+    async def test_a_stream_the_log_outran_says_so(self, burst_app, compress):
+        if compress:
+            pytest.importorskip("zstandard")
+        async with _stream_client(burst_app) as client:
+            response = await client.post(
+                "/stream",
+                params={"compress": compress},
+                headers={"Accept-Encoding": "zstd"},
+                json={"context": {"id": "outrun-stream"}},
+            )
+        assert response.headers.get("content-encoding") == ("zstd" if compress else None)
+        assert "event: expired" in response.text
+        assert '"expired": true' in response.text
 
     def test_a_run_the_log_outran_fails_instead_of_lying(self, burst_app):
         """Returning the last event it happened to see would report a mid-run

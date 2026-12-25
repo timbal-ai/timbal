@@ -4,13 +4,13 @@ import json
 import os
 from datetime import UTC, datetime
 from typing import get_args
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
 from openai.types.completion_usage import CompletionTokensDetails, CompletionUsage, PromptTokensDetails
-from timbal.collectors.impl.openai import ChatCompletionCollector
+from timbal.collectors.impl.chat_completions import ChatCompletionCollector
 from timbal.core.llm.chat_completions import prepare_chat_completions_request
 from timbal.core.llm.messages import prepare_messages_request
 from timbal.core.llm.prompt_cache import (
@@ -391,30 +391,34 @@ class TestAnthropicAndBedrock:
         assert captured["tools"] == tools
         assert captured["system"][0]["cache_control"] == short
 
-    async def test_native_content_blocks_can_still_be_replayed(self):
+    async def test_native_content_blocks_can_still_be_replayed(self, wire):
         from anthropic.types import TextBlock
+        from timbal.core.llm import _llm_router
 
+        calls, replies = wire
+        replies.append(
+            httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text='event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            )
+        )
+        _make_run_context()
         prompt = SystemPrompt(static="Stable rules.", dynamic="Per-session note.")
         native_block = TextBlock(type="text", text="Previous reply")
         messages = [{"role": "assistant", "content": [native_block]}, {"role": "user", "content": "Hi"}]
-        captured, fake_create = _capture_create()
-        client = MagicMock()
-        client.messages.create = fake_create
-        create_stream, _ = prepare_messages_request(
-            client=client,
-            model_name="claude-sonnet-5-5",
-            request_headers={},
+        async for _ in _llm_router(
+            model="anthropic/claude-sonnet-5-5",
             system_prompt=prompt,
-            messages=[],
-            tools=None,
             max_tokens=50,
-            temperature=None,
-            output_model=None,
             provider_params={"messages": messages},
-        )
-        await _drive(create_stream)
-        assert captured["messages"] == messages
-        assert captured["system"] == prompt.as_text()
+            max_retries=0,
+        ):
+            pass
+        body = json.loads(calls[0].content)
+        assert body["messages"][0]["content"] == [{"type": "text", "text": "Previous reply"}]
+        assert body["system"] == prompt.as_text()
+        assert messages[0]["content"][0] is native_block
 
     def test_converse_cache_point_follows_the_static_text(self):
         blocks = bedrock_converse_system(SystemPrompt(static="Stable rules.", dynamic="Caller: +1"))
@@ -621,7 +625,7 @@ async def test_catalog_models_serialize_pinned_sections(model_id, openai_api, mo
         sdk = AsyncAnthropic if provider == "anthropic" else AsyncOpenAI
         base_url = "https://test.invalid" if provider == "anthropic" else "https://test.invalid/v1"
         client = sdk(api_key="test-key", base_url=base_url, http_client=http)
-        monkeypatch.setattr("timbal.core.llm.router._resolve_client", lambda *_: (client, None))
+        monkeypatch.setattr("timbal.core.llm.router._resolve_client", AsyncMock(return_value=(client, None)))
         async for _ in _llm_router(
             model=model_id, system_prompt=prompt, messages=[Message.validate("Hi")], max_tokens=64
         ):

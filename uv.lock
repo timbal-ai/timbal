@@ -2268,12 +2268,11 @@ wheels = [
 name = "timbal"
 source = { editable = "." }
 dependencies = [
-    { name = "anthropic" },
-    { name = "httpx", extra = ["zstd"] },
+    { name = "httpx" },
+    { name = "httpx-sse" },
     { name = "jsonschema" },
     { name = "mcp" },
-    { name = "openai" },
-    { name = "pydantic", extra = ["email"] },
+    { name = "pydantic" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
     { name = "structlog" },
@@ -2285,16 +2284,19 @@ dependencies = [
 all = [
     { name = "aiortc" },
     { name = "fastapi" },
+    { name = "httpx", extra = ["zstd"] },
     { name = "huggingface-hub" },
     { name = "libcst" },
     { name = "livekit" },
     { name = "onnxruntime" },
     { name = "openpyxl" },
     { name = "ormsgpack" },
+    { name = "pydantic", extra = ["email"] },
     { name = "pymupdf" },
     { name = "python-docx" },
     { name = "rich" },
     { name = "ruff" },
+    { name = "sniffio" },
     { name = "transformers" },
     { name = "uvicorn" },
     { name = "websockets" },
@@ -2309,11 +2311,13 @@ documents = [
     { name = "python-docx" },
 ]
 evals = [
+    { name = "pydantic", extra = ["email"] },
     { name = "rich" },
 ]
 server = [
     { name = "fastapi" },
     { name = "ormsgpack" },
+    { name = "sniffio" },
     { name = "uvicorn" },
     { name = "websockets" },
 ]
@@ -2326,10 +2330,15 @@ voice = [
 voice-livekit = [
     { name = "livekit" },
 ]
+zstd = [
+    { name = "httpx", extra = ["zstd"] },
+]
 
 [package.dev-dependencies]
 dev = [
+    { name = "anthropic" },
     { name = "lancedb" },
+    { name = "openai" },
     { name = "pyngrok" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -2343,10 +2352,12 @@ dev = [
 requires-dist = [
     { name = "aiortc", marker = "extra == 'all'", specifier = ">=1.9.0" },
     { name = "aiortc", marker = "extra == 'voice'", specifier = ">=1.9.0" },
-    { name = "anthropic", specifier = ">=0.83.0" },
     { name = "fastapi", marker = "extra == 'all'", specifier = ">=0.115.8" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.115.8" },
-    { name = "httpx", extras = ["zstd"], specifier = ">=0.28.0" },
+    { name = "httpx", specifier = ">=0.28.0" },
+    { name = "httpx", extras = ["zstd"], marker = "extra == 'all'", specifier = ">=0.28.0" },
+    { name = "httpx", extras = ["zstd"], marker = "extra == 'zstd'", specifier = ">=0.28.0" },
+    { name = "httpx-sse", specifier = ">=0.4.0" },
     { name = "huggingface-hub", marker = "extra == 'all'", specifier = ">=0.28.0" },
     { name = "huggingface-hub", marker = "extra == 'voice'", specifier = ">=0.28.0" },
     { name = "jsonschema", specifier = ">=4.20.0" },
@@ -2357,12 +2368,13 @@ requires-dist = [
     { name = "mcp", specifier = ">=1.26.0,<2" },
     { name = "onnxruntime", marker = "extra == 'all'", specifier = ">=1.20.0" },
     { name = "onnxruntime", marker = "extra == 'voice'", specifier = ">=1.20.0" },
-    { name = "openai", specifier = ">=1.99.2" },
     { name = "openpyxl", marker = "extra == 'all'", specifier = ">=3.1.5" },
     { name = "openpyxl", marker = "extra == 'documents'", specifier = ">=3.1.5" },
     { name = "ormsgpack", marker = "extra == 'all'", specifier = ">=1.5.0" },
     { name = "ormsgpack", marker = "extra == 'server'", specifier = ">=1.5.0" },
-    { name = "pydantic", extras = ["email"], specifier = ">=2.10.6" },
+    { name = "pydantic", specifier = ">=2.10.6" },
+    { name = "pydantic", extras = ["email"], marker = "extra == 'all'", specifier = ">=2.10.6" },
+    { name = "pydantic", extras = ["email"], marker = "extra == 'evals'", specifier = ">=2.10.6" },
     { name = "pymupdf", marker = "extra == 'all'", specifier = ">=1.27.1" },
     { name = "pymupdf", marker = "extra == 'documents'", specifier = ">=1.27.1" },
     { name = "python-docx", marker = "extra == 'all'", specifier = ">=1.1.2" },
@@ -2373,6 +2385,8 @@ requires-dist = [
     { name = "rich", marker = "extra == 'evals'", specifier = ">=14.2.0" },
     { name = "ruff", marker = "extra == 'all'", specifier = ">=0.9.3" },
     { name = "ruff", marker = "extra == 'codegen'", specifier = ">=0.9.3" },
+    { name = "sniffio", marker = "extra == 'all'", specifier = ">=1.3.1" },
+    { name = "sniffio", marker = "extra == 'server'", specifier = ">=1.3.1" },
     { name = "structlog", specifier = ">=25.1.0" },
     { name = "transformers", marker = "extra == 'all'", specifier = ">=4.40.0" },
     { name = "transformers", marker = "extra == 'voice'", specifier = ">=4.40.0" },
@@ -2383,11 +2397,13 @@ requires-dist = [
     { name = "websockets", marker = "extra == 'all'", specifier = ">=15.0.1" },
     { name = "websockets", marker = "extra == 'server'", specifier = ">=15.0.1" },
 ]
-provides-extras = ["all", "codegen", "documents", "evals", "server", "voice", "voice-livekit"]
+provides-extras = ["all", "codegen", "documents", "evals", "server", "voice", "voice-livekit", "zstd"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "anthropic", specifier = ">=0.83.0" },
     { name = "lancedb", specifier = ">=0.25.3" },
+    { name = "openai", specifier = ">=1.99.2" },
     { name = "pyngrok", specifier = ">=7.2.3" },
     { name = "pytest", specifier = ">=8.3.4" },
     { name = "pytest-asyncio", specifier = ">=0.25.2" },

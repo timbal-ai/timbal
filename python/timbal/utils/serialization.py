@@ -9,10 +9,42 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, TypeAdapter
+from pydantic_core import to_json
 
 if TYPE_CHECKING:
     from ..state.tracing.span import Span
     from ..types.message import Message
+
+
+def _plain_json(value: Any) -> bool:
+    # Only use the fast encoder for values with identical JSON on the wire.
+    # In particular, keep HTTPX's float formatting and non-finite value rejection.
+    kind = type(value)
+    if value is None or kind is str or kind is bool:
+        return True
+    if kind is int:
+        return value.bit_length() <= 63
+    if kind is dict:
+        for key, item in value.items():
+            if type(key) is not str or not _plain_json(item):
+                return False
+        return True
+    if kind is list:
+        for item in value:
+            if not _plain_json(item):
+                return False
+        return True
+    return False
+
+
+def compact_json_bytes(value: Any) -> bytes | None:
+    """Match compact UTF-8 json.dumps exactly, or leave encoding to the caller."""
+    try:
+        if _plain_json(value):
+            return to_json(value)
+    except (ValueError, RecursionError):
+        pass
+    return None
 
 
 def json_response_carries(value: Any) -> bool:

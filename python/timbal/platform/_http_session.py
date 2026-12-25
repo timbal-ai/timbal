@@ -1,6 +1,7 @@
-"""Run-scoped connection reuse for buffered platform requests.
+"""Connection reuse for buffered platform requests.
 
-Scopes own their pools; there is no process-global or cross-event-loop client.
+Scopes own their pools. Server traces use a separate pool on the same event
+loop, retired on idle or when the server flushes.
 Retiring a scope stops new borrowers but lets requests already in flight finish.
 The last borrower then closes the pool. Detached tasks with an inherited retired
 scope fall back to a short-lived client on their next request.
@@ -8,11 +9,14 @@ scope fall back to a short-lived client on their next request.
 
 import asyncio
 import os
+import ssl
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import httpx
+
+from ..core._http_pool import HTTPPool
 
 
 class _NoResponseCookies(DefaultCookiePolicy):
@@ -23,12 +27,14 @@ class _NoResponseCookies(DefaultCookiePolicy):
 
 
 class _Session:
-    def __init__(self) -> None:
+    def __init__(self, *, share_trace_pool: bool = False) -> None:
         self.loop = asyncio.get_running_loop()
         self.pid = os.getpid()
         self.client: httpx.AsyncClient | None = None
         self.borrowers = 0
         self.retired = False
+        self.share_trace_pool = share_trace_pool
+        self.cache_reads: asyncio.Semaphore | None = None
 
     def usable(self) -> bool:
         return not self.retired and self.loop is asyncio.get_running_loop() and self.pid == os.getpid()
@@ -39,21 +45,89 @@ class _Session:
             await client.aclose()
 
 
+class _ServerTraceSession(_Session):
+    """Loop-owned trace connections. Each call supplies its own URL, credentials and timeout."""
+
+    _MAX_POOLS = 8
+    _GROW_AT = 8
+    _CONNECTIONS_PER_POOL = 16
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pools: list[HTTPPool] = []
+        self.idle_since = self.loop.time()
+        self.verify: ssl.SSLContext | None = None
+
+    def _new_pool(self, timeout: httpx.Timeout, verify: ssl.SSLContext) -> HTTPPool:
+        # Keep HTTP/1.1 idle socket scans small, with 128 connections across eight pools.
+        client = httpx.AsyncClient(
+            timeout=timeout,
+            verify=verify,
+            cookies=CookieJar(policy=_NoResponseCookies()),
+            limits=httpx.Limits(
+                max_connections=self._CONNECTIONS_PER_POOL, max_keepalive_connections=self._CONNECTIONS_PER_POOL
+            ),
+        )
+        pool = HTTPPool(client)
+        self.pools.append(pool)
+        return pool
+
+    @asynccontextmanager
+    async def borrow(self, timeout: httpx.Timeout):
+        self.borrowers += 1
+        try:
+            if self.verify is None:
+                from ..core._http_trust import load_trust
+
+                self.verify = await load_trust()
+            pool = min(self.pools, key=lambda p: p.users, default=None)
+            if pool is None or (pool.users >= self._GROW_AT and len(self.pools) < self._MAX_POOLS):
+                pool = self._new_pool(timeout, self.verify)
+            pool.users += 1
+            try:
+                await pool.wait_to_start(self.loop)
+                yield pool.http
+            finally:
+                pool.users -= 1
+                if not pool.users:
+                    pool.idle_since = self.loop.time()
+        finally:
+            self.borrowers -= 1
+            if not self.borrowers:
+                self.idle_since = self.loop.time()
+                await self.close_if_idle()
+
+    async def close_idle_pools(self, cutoff: float) -> None:
+        # A steady trickle may only use the first pool after a burst. Remove
+        # idle siblings before awaiting close so no new borrower sees them.
+        stale = [p for p in self.pools if not p.users and p.idle_since <= cutoff]
+        if stale:
+            self.pools = [p for p in self.pools if p not in stale]
+            await asyncio.gather(*(p.http.aclose() for p in stale))
+
+    async def close_if_idle(self) -> None:
+        if self.retired and not self.borrowers:
+            await self.close_idle_pools(float("inf"))
+
+
 _SESSION: ContextVar[_Session | None] = ContextVar("timbal_platform_http_session", default=None)
 
 
 @asynccontextmanager
-async def platform_http_session():
+async def platform_http_session(*, share_trace_pool: bool = False, cache_reads: asyncio.Semaphore | None = None):
     """Reuse connections within one runner invocation, creating clients lazily.
 
     Nested scopes reuse their live parent. Retiring a scope does not wait for
     detached work: requests in progress retain ownership until their own cleanup.
+    HTTP jobs can delegate traces to the server's pool, closed by its shutdown
+    flush. An explicit enclosing scope always keeps its own policy.
     """
     inherited = _SESSION.get()
     if inherited is not None and inherited.usable():
         yield
         return
-    session = _Session()
+    session = _Session(share_trace_pool=share_trace_pool)
+    session.cache_reads = cache_reads
     token = _SESSION.set(session)
     try:
         yield
@@ -68,6 +142,10 @@ async def request_client(timeout: httpx.Timeout):
     session = _SESSION.get()
     if session is None or not session.usable():
         async with httpx.AsyncClient(timeout=timeout) as client:
+            yield client
+        return
+    if isinstance(session, _ServerTraceSession):
+        async with session.borrow(timeout) as client:
             yield client
         return
     # No await between eligibility, construction and borrowing. Sibling tasks

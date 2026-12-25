@@ -1,4 +1,4 @@
-"""Tests for AnthropicCollector event processing."""
+"""Tests for MessagesCollector event processing."""
 import time
 
 import pytest
@@ -35,7 +35,7 @@ from anthropic.types.beta import (
     BetaToolUseBlock,
 )
 
-from timbal.collectors.impl.anthropic import AnthropicCollector
+from timbal.collectors.impl.messages import MessagesCollector
 from timbal.state import set_billing_id, set_call_id, set_run_context
 from timbal.state.context import RunContext
 from timbal.state.tracing.span import Span
@@ -84,7 +84,7 @@ def _make_context():
 
 
 def _make_collector():
-    return AnthropicCollector(async_gen=_empty_gen(), start=time.perf_counter())
+    return MessagesCollector(async_gen=_empty_gen(), start=time.perf_counter())
 
 
 def _make_message_start(msg_id="msg_abc123", model="claude-sonnet-4-6"):
@@ -119,22 +119,22 @@ def _make_beta_message_start(msg_id="msg_beta", model="claude-sonnet-4-6"):
     })
 
 
-class TestAnthropicCollectorCanHandle:
+class TestMessagesCollectorCanHandle:
     def test_handles_raw_message_start(self):
         event = _make_message_start()
-        assert AnthropicCollector.can_handle(event) is True
+        assert MessagesCollector.can_handle(event) is True
 
     def test_handles_beta_raw_message_start(self):
         event = _make_beta_message_start()
-        assert AnthropicCollector.can_handle(event) is True
+        assert MessagesCollector.can_handle(event) is True
 
     def test_does_not_handle_arbitrary_object(self):
-        assert AnthropicCollector.can_handle("not an event") is False
-        assert AnthropicCollector.can_handle(42) is False
-        assert AnthropicCollector.can_handle(None) is False
+        assert MessagesCollector.can_handle("not an event") is False
+        assert MessagesCollector.can_handle(42) is False
+        assert MessagesCollector.can_handle(None) is False
 
 
-class TestAnthropicCollectorTextMessage:
+class TestMessagesCollectorTextMessage:
     def test_text_message_end_to_end(self):
         _make_context()
         collector = _make_collector()
@@ -207,7 +207,7 @@ class TestAnthropicCollectorTextMessage:
         assert result is None
 
 
-class TestAnthropicCollectorToolUse:
+class TestMessagesCollectorToolUse:
     def test_tool_use_end_to_end(self):
         _make_context()
         collector = _make_collector()
@@ -258,7 +258,7 @@ class TestAnthropicCollectorToolUse:
         assert msg.content[0].is_server_tool_use is True
 
 
-class TestAnthropicCollectorThinking:
+class TestMessagesCollectorThinking:
     def test_thinking_block_end_to_end(self):
         _make_context()
         collector = _make_collector()
@@ -305,7 +305,7 @@ class TestAnthropicCollectorThinking:
         assert collector.content[0]["signature"] == "sig_abc"
 
 
-class TestAnthropicCollectorWebSearch:
+class TestMessagesCollectorWebSearch:
     def test_web_search_tool_result_returns_none_from_process(self):
         _make_context()
         collector = _make_collector()
@@ -327,7 +327,7 @@ class TestAnthropicCollectorWebSearch:
         assert isinstance(msg.content[0], CustomContent)
 
 
-class TestAnthropicCollectorToolSearch:
+class TestMessagesCollectorToolSearch:
     def test_tool_search_result_kept_verbatim(self):
         from anthropic.types import ServerToolUseBlock, ToolSearchToolResultBlock
 
@@ -373,7 +373,7 @@ class TestAnthropicCollectorToolSearch:
         assert block.to_openai_chat_completions_input() is None
 
 
-class TestAnthropicCollectorMessageDelta:
+class TestMessagesCollectorMessageDelta:
     def test_stop_reason_end_turn(self):
         _make_context()
         collector = _make_collector()
@@ -420,7 +420,7 @@ class TestAnthropicCollectorMessageDelta:
         assert msg.stop_reason == "tool_use"
 
 
-class TestAnthropicCollectorBetaVariants:
+class TestMessagesCollectorBetaVariants:
     def test_beta_text_message(self):
         _make_context()
         collector = _make_collector()
@@ -507,7 +507,7 @@ class TestAnthropicCollectorBetaVariants:
         assert result is None
 
 
-class TestAnthropicCollectorContentBlockStop:
+class TestMessagesCollectorContentBlockStop:
     def test_stop_for_unknown_block_returns_none(self):
         """ContentBlockStop for a block not in content_blocks returns None."""
         _make_context()
@@ -544,7 +544,7 @@ def _usage_message_delta(usage: dict | MessageDeltaUsage) -> RawMessageDeltaEven
     })
 
 
-class TestAnthropicCollectorUsageAccounting:
+class TestMessagesCollectorUsageAccounting:
     """Billing units derived from message_start + message_delta.
 
     Payload shapes below are copied from live captures against api.anthropic.com

@@ -8,7 +8,9 @@ decompression, `Accept-Encoding` / `Accept-Patch` advertisement, span upserts or
 import asyncio
 import gzip
 import json
+import threading
 import time
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -413,10 +415,11 @@ class TestDeltas:
         assert [s["span"]["call_id"] for s in last["spans"]] == [step.call_id]
         assert next(s for s in stored.as_records() if s.call_id == step.call_id).output == "late real output"
 
-    @pytest.mark.parametrize("clock", ["clock", "coarse_clock"])
+    @pytest.mark.parametrize("clock", ["clock", "coarse_clock", "clock_behind"])
     async def test_snapshots_keep_rising_in_a_new_process(self, clock, monkeypatch):
         from timbal.state.tracing.providers import platform as platform_module
 
+        monkeypatch.setattr(platform_module, "_epoch_offset_ns", None)
         if clock == "coarse_clock":
             # time_ns() in 15.6 ms ticks, as on Windows before Python 3.13: the new process's first number
             # used to be that tick, equal to what the first process last sent (the platform drops it).
@@ -433,6 +436,13 @@ class TestDeltas:
             platform_module._last_snapshot = 0
             platform_module._epoch_offset_ns = None
             PlatformTracingProvider._delta_runs.clear()
+            # A fresh process won't mistake the previous writer's newer snapshot
+            # for one of its own concurrent saves and suppress the stale-save retry.
+            PlatformTracingProvider._own_snapshots.clear()
+            PlatformTracingProvider._recent.clear()
+            if clock == "clock_behind":
+                # The second process starts 2 ms behind the last acknowledged save.
+                monkeypatch.setattr(platform_module, "_epoch_ns", lambda: first - 2_000_000)
             step = next(s for s in ctx._trace.as_records() if s.path == "agent.step")
             step._output_dump = "resumed elsewhere"
             await provider._store(ctx)
@@ -1263,15 +1273,41 @@ class TestTransientFailures:
             await provider._store(ctx)
         assert [s["seq"] for s in server.patches[-1]["body"]["spans"]] == [1]
 
+    async def test_compressed_upload_releases_plain_json_before_the_request(self, monkeypatch):
+        server = FakePlatform()
+        PlatformTracingProvider._host_caps(CONFIG.host).gzip = True
+        _, provider = tool_loop(1)
+        ctx = self.context(provider)
+        encode = platform_module._encode
+        original = None
+
+        def track(payload):
+            nonlocal original
+            # A memoryview is a weak-referenceable buffer, unlike bytes.
+            body = memoryview(encode(payload))
+            original = weakref.ref(body)
+            return body
+
+        async def request(**kwargs):
+            assert original is not None and original() is None
+            return await server.request(**kwargs)
+
+        monkeypatch.setattr(platform_module, "_encode", track)
+        monkeypatch.setattr("timbal.platform.utils._request", request)
+        await provider._store(ctx)
+        assert server.patches[-1]["gzip"]
+        assert provider._recall(provider._target(ctx)[2]).model_dump() == ctx._trace.model_dump()
+
     async def test_large_bodies_compress_off_the_event_loop(self, monkeypatch):
-        offloaded = []
-        original = asyncio.to_thread
+        loop_thread = threading.get_ident()
+        compression_threads = []
+        original = gzip.compress
 
-        async def spy(func, *args, **kwargs):
-            offloaded.append(func)
-            return await original(func, *args, **kwargs)
+        def spy(*args, **kwargs):
+            compression_threads.append(threading.get_ident())
+            return original(*args, **kwargs)
 
-        monkeypatch.setattr(asyncio, "to_thread", spy)
+        monkeypatch.setattr(gzip, "compress", spy)
         server = FakePlatform()
         PlatformTracingProvider._host_caps(CONFIG.host).gzip = True
         _, provider = tool_loop(1)
@@ -1280,7 +1316,7 @@ class TestTransientFailures:
         ctx._trace["r"].metadata["blob"] = blob
         with patch("timbal.platform.utils._request", server.request):
             await provider._store(ctx)
-        assert offloaded == [gzip.compress]
+        assert len(compression_threads) == 1 and compression_threads[0] != loop_thread
         assert server.patches[-1]["gzip"] and server.runs[ctx.id]["trace"][0]["metadata"]["blob"] == blob
 
     async def test_an_owed_save_pushed_out_of_the_bound_is_logged(self, monkeypatch):

@@ -2,7 +2,9 @@
 file loading, and per-API request dispatch through the shared retry loop."""
 
 import asyncio
+from collections.abc import Iterator
 from functools import cache
+from io import IOBase
 from typing import Any
 
 import structlog
@@ -14,7 +16,8 @@ from ...utils import create_model_from_handler
 from ..attachment_limit import bound_unfittable_attachments
 from ..runnable import Runnable
 from .chat_completions import prepare_chat_completions_request
-from .clients import _get_file_client, _resolve_client
+from .clients import _get_file_client
+from .clients import _resolve_client_async as _resolve_client
 from .effort import EffortAPI, EffortChange, map_reasoning_effort, requested_effort, served_model, without_effort
 from .messages import prepare_messages_request
 from .prompt_cache import PROMPT_CACHE_KEY_HEADER, SystemPrompt, session_prompt_cache_key
@@ -23,6 +26,27 @@ from .responses import prepare_responses_request
 from .retry import _retry_on_error
 
 logger = structlog.get_logger("timbal.core.llm")
+
+
+def _provider_param(value: Any, key: str | None = None) -> Any:
+    """Prepare native overrides once, before tool filtering, effort remapping and retries."""
+    # Raw extensions use wire aliases throughout, including inside nested lists.
+    raw = key == "extra_body"
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json", exclude_unset=True, by_alias=True if raw else None)
+    if (key is None or raw) and isinstance(value, dict):
+        return {name: _provider_param(part, key if raw else name) for name, part in value.items()}
+    if raw and isinstance(value, (tuple, list)):
+        return [_provider_param(item, key) for item in value]
+    # Snapshot one-shot iterators only in provider fields that accept sequences.
+    # Tool filtering may also replace entries in these lists.
+    if key in ("messages", "input", "system", "tools", "content", "tool_calls"):
+        if isinstance(value, (list, tuple, Iterator)) and not isinstance(value, IOBase):
+            # Keep native blocks opaque until the Messages adapter has chosen cache breakpoints.
+            if key == "content":
+                return list(value)
+            return [_provider_param(item) for item in value]
+    return value
 
 
 def _set_model_metadata(provider: str, model_name: str, model_api: str) -> None:
@@ -65,7 +89,7 @@ async def _llm_router(
     output_model: type[BaseModel] | None = None,
     base_url: str | SecretStr | None = None,
     api_key: str | SecretStr | None = None,
-    max_retries: int = 0,
+    max_retries: int | None = None,
     retry_delay: float = 1.0,
     fail_fast_rate_limit: bool = False,
     provider_params: dict[str, Any] | None = None,
@@ -129,6 +153,10 @@ async def _llm_router(
     if config is None:
         raise ValueError(f"Unsupported provider: {provider}")
 
+    # Only caller overrides need conversion. Generated histories go straight to the adapter.
+    if provider_params:
+        provider_params = _provider_param(provider_params)
+
     # model_params outlive the model they were written for (a Studio publish, a
     # per-call override, a provider reroute): send the effort this model takes.
     asked = requested_effort(provider_params)
@@ -160,7 +188,7 @@ async def _llm_router(
         if run_context.platform_config.subject.project_id:
             request_headers["x-timbal-project-id"] = run_context.platform_config.subject.project_id
 
-    client, base_url = _resolve_client(provider, config, api_key, base_url, run_context)
+    client, base_url = await _resolve_client(provider, config, api_key, base_url, run_context)
 
     # Eagerly load all unloaded file content (async, concurrent) before
     # serialization.  This scan lives here — not inside to_*_input() — because:
@@ -198,46 +226,45 @@ async def _llm_router(
         "output_model": output_model,
     }
 
-    def prepare(params: dict[str, Any]):
-        if provider == "anthropic":
-            return prepare_messages_request(**request_kwargs, provider_params=params, deferred_tools=deferred_tools)
-        if api == "responses":
-            return prepare_responses_request(
-                provider=provider, **request_kwargs, provider_params=params, deferred_tools=deferred_tools
-            )
-        # OpenAI Chat Completions compatible providers
-        return prepare_chat_completions_request(
-            provider=provider, config=config, **request_kwargs, provider_params=params
-        )
-
-    def stream(params: dict[str, Any]):
-        create_stream, context = prepare(params)
-        return _retry_on_error(
-            create_stream,
-            max_retries,
-            retry_delay,
-            context,
-            fail_fast_rate_limit=fail_fast_rate_limit,
-            idle_timeout=stream_idle_timeout,
-        )
-
-    # Safety net for what the catalog can't know (an unannounced reroute, a
-    # model it doesn't list): a provider that refuses a request naming an
-    # effort gets it once more without one. Messages takes no effort alias.
+    # Retry a refused effort once without it. Keep dispatch in this frame so
+    # each suspended stream need not retain two closures and their cells.
     fallback = without_effort(provider_params) if provider != "anthropic" else None
     emitted = False
-    try:
-        async for res_chunk in stream(provider_params):
-            emitted = True
-            yield res_chunk  # type: ignore[return-type]
-        return
-    except Exception as e:
-        if emitted or fallback is None or asked is None or getattr(e, "status_code", None) != 400:
-            raise
-        _note_effort_change(
-            model,
-            EffortChange(asked=asked, sent=None, served_by=served_model(model), reason="provider_rejected"),
-            error=str(e),
-        )
-    async for res_chunk in stream(fallback):
-        yield res_chunk  # type: ignore[return-type]
+    while True:
+        try:
+            if provider == "anthropic":
+                create_stream, context = prepare_messages_request(
+                    **request_kwargs, provider_params=provider_params, deferred_tools=deferred_tools
+                )
+            elif api == "responses":
+                create_stream, context = prepare_responses_request(
+                    provider=provider,
+                    **request_kwargs,
+                    provider_params=provider_params,
+                    deferred_tools=deferred_tools,
+                )
+            else:
+                create_stream, context = prepare_chat_completions_request(
+                    provider=provider, config=config, **request_kwargs, provider_params=provider_params
+                )
+
+            async for res_chunk in _retry_on_error(
+                create_stream,
+                max_retries,
+                retry_delay,
+                context,
+                fail_fast_rate_limit=fail_fast_rate_limit,
+                idle_timeout=stream_idle_timeout,
+            ):
+                emitted = True
+                yield res_chunk  # type: ignore[return-type]
+            return
+        except Exception as e:
+            if emitted or fallback is None or asked is None or getattr(e, "status_code", None) != 400:
+                raise
+            _note_effort_change(
+                model,
+                EffortChange(asked=asked, sent=None, served_by=served_model(model), reason="provider_rejected"),
+                error=str(e),
+            )
+            provider_params, fallback = fallback, None

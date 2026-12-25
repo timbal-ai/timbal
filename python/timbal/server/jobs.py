@@ -1,9 +1,16 @@
 import asyncio
+import logging
 import time
-from collections.abc import AsyncGenerator
+import weakref
+from array import array
+from collections import OrderedDict
+from collections.abc import AsyncGenerator, Callable
+from importlib.util import find_spec
 from typing import Any
 
 from uuid_extensions import uuid7
+
+from ._replay import MIN_BYTES, PackedReplay, pack
 
 # How long a finished job stays readable before the store forgets it. The window
 # is what makes reconnection work at the edges: a consumer that dropped just
@@ -20,6 +27,10 @@ MAX_READ_LIMIT = 2000
 # stream, not just the reconnect backlog.
 DEFAULT_MAX_EVENTS = 50_000
 DEFAULT_MAX_BYTES = 32 * 1024 * 1024
+
+# Repeated HTTP deltas share a JSON envelope (run id, path, call id, ...).
+# Bound the per-job prefix and avoid parsing or depending on the wire schema.
+_PREFIX_CHARS = 192
 
 
 class RunIdInUse(Exception):
@@ -68,16 +79,24 @@ class Job:
         replayable: bool = True,
         max_events: int | None = DEFAULT_MAX_EVENTS,
         max_bytes: int | None = DEFAULT_MAX_BYTES,
+        compact: bool = False,
     ) -> None:
         self.task = task
         self.replayable = replayable
         self._max_events = max_events or 0
         self._max_bytes = max_bytes or 0
-        # (seq, event) for every seq past `forgotten_through`, contiguous, so
-        # seq S sits at index S - forgotten_through - 1 — which is what lets
-        # `read` slice instead of scan.
-        self.events: list[tuple[int, Any]] = []
-        self._sizes: list[int] = []
+        # The HTTP log keeps only JSON strings. Sequence numbers are
+        # contiguous even after a trim, so readers can derive them without
+        # retaining a tracked tuple per delta. Keep standalone logs as-is.
+        self._compact = compact
+        self._prefix = ""
+        self._last_suffix_seq = 0
+        self._entries: list[Any] = []
+        self._packed: PackedReplay | None = None
+        # Compact replay stores ASCII payload lengths, often just above
+        # Python's small-int cache. Keep one unboxed length per entry.
+        # A single oversized event is allowed, so use a 64-bit counter.
+        self._sizes: array[int] | list[int] = array("Q") if compact else []
         self._nbytes = 0
         self.forgotten_through = 0
         self.next_seq = 1
@@ -86,21 +105,61 @@ class Job:
         self._waiters: list[asyncio.Future] = []
 
     @property
+    def events(self) -> list[tuple[int, Any]]:
+        """All retained entries. Compact logs materialize this snapshot on demand."""
+        if self._compact:
+            return self._snapshot(0, len(self._sizes))
+        return self._entries
+
+    def _snapshot(self, offset: int, limit: int) -> list[tuple[int, Any]]:
+        batch = self._entries[offset : offset + limit] if self._packed is None else self._packed.read(offset, limit)
+        if not self._compact:
+            return batch
+        # The ring always accounts for the original length. A shorter
+        # string is a suffix, without a separate marker object per event.
+        if self._prefix:
+            for i, item in enumerate(batch):
+                if type(item) is str and len(item) < self._sizes[offset + i]:
+                    batch[i] = self._prefix + item
+        return list(enumerate(batch, self.forgotten_through + offset + 1))
+
+    @property
     def last_seq(self) -> int:
         """Highest seq appended so far (0 before the first event)."""
         return self.next_seq - 1
 
     def append(self, event: Any) -> None:
-        # Sizing an event means serializing it, and `/stream` serializes it
-        # again to frame it — so the byte cap costs every event a second dump.
-        # Worth it to bound memory by the thing that actually fills it, but not
-        # worth paying when the cap is off.
+        if self._packed is not None:
+            self._entries = self._packed.read(0, len(self._sizes))
+            self._packed = None
+        # HTTP replay passes the already encoded payload, so the byte limit
+        # and the live stream can share a single serialization.
         nbytes = _event_nbytes(event) if self._max_bytes > 0 else 0
-        self.events.append((self.next_seq, event))
+        if self._compact and nbytes >= _PREFIX_CHARS and type(event) is str:
+            if not self._prefix and self._entries:
+                previous = self._entries[-1]
+                if (
+                    type(previous) is str
+                    and len(previous) >= _PREFIX_CHARS
+                    and event.startswith(previous[:_PREFIX_CHARS])
+                ):
+                    self._prefix = previous[:_PREFIX_CHARS]
+            if self._prefix and event.startswith(self._prefix):
+                event = event[_PREFIX_CHARS:]
+                self._last_suffix_seq = self.next_seq
+        self._entries.append(event if self._compact else (self.next_seq, event))
         self._sizes.append(nbytes)
         self._nbytes += nbytes
         self.next_seq += 1
         self._trim()
+        self._wake()
+
+    def _skip_event(self) -> None:
+        """A missing snapshot breaks the contiguous log just like a trim past its sequence."""
+        self._drop(len(self._entries))
+        self._nbytes = 0
+        self.forgotten_through = self.next_seq
+        self.next_seq += 1
         self._wake()
 
     def finish(self) -> None:
@@ -149,7 +208,7 @@ class Job:
         limit = max(1, min(limit, MAX_READ_LIMIT))
         start = max(after, 0)
         offset = start - self.forgotten_through
-        batch = self.events[offset : offset + limit]
+        batch = self._snapshot(offset, limit)
         next_cursor = batch[-1][0] if batch else after
         return batch, next_cursor, self.done and next_cursor >= self.last_seq, False
 
@@ -179,23 +238,20 @@ class Job:
         """
         cursor = after
         while True:
-            # Registered before the read, not after: an `append` landing in
-            # between has to resolve a waiter that already exists. Register
-            # second and that wake is lost — and for the last event of a run,
-            # lost means this generator waits for an event that never comes.
-            waiter = self._waiter()
             batch, cursor, done, gapped = self.read(cursor, limit=MAX_READ_LIMIT)
             if gapped:
-                self._discard(waiter)
                 return
             if not batch and not done:
+                # Allocate only when we may sleep. Recheck after registration
+                # so the last append or finish can never leave a reader stuck.
+                waiter = self._waiter()
                 try:
-                    await waiter
+                    if not self.done and self.last_seq <= cursor:
+                        await waiter
                 finally:
                     self._discard(waiter)
                 continue
 
-            self._discard(waiter)
             for entry in batch:
                 yield entry
             if not self.replayable:
@@ -217,14 +273,17 @@ class Job:
         keep = seq - self.forgotten_through
         if keep > 0:
             self._nbytes -= sum(self._sizes[:keep])
-            del self.events[:keep]
-            del self._sizes[:keep]
-            self.forgotten_through = seq
+            self._drop(keep)
+
+    def _drop(self, count: int) -> None:
+        del self._entries[:count]
+        del self._sizes[:count]
+        self.forgotten_through += count
+        if self.forgotten_through >= self._last_suffix_seq:
+            self._prefix = ""
 
     def _over_cap(self, n: int, nbytes: int) -> bool:
-        return (self._max_events > 0 and n > self._max_events) or (
-            self._max_bytes > 0 and nbytes > self._max_bytes
-        )
+        return (self._max_events > 0 and n > self._max_events) or (self._max_bytes > 0 and nbytes > self._max_bytes)
 
     def _trim(self) -> None:
         """Drop the oldest events until the ring fits. Never drops the tip.
@@ -237,16 +296,14 @@ class Job:
         the run. Forgetting stays the fast path; this is the backstop.
         """
         drop = 0
-        n = len(self.events)
+        n = len(self._entries)
         nbytes = self._nbytes
         while n - drop > 1 and self._over_cap(n - drop, nbytes):
             nbytes -= self._sizes[drop]
             drop += 1
         if drop:
-            del self.events[:drop]
-            del self._sizes[:drop]
+            self._drop(drop)
             self._nbytes = nbytes
-            self.forgotten_through += drop
 
 
 def _event_nbytes(event: Any) -> int:
@@ -266,11 +323,20 @@ class JobStore:
         retention_secs: float = DEFAULT_RETENTION_SECS,
         max_events: int | None = DEFAULT_MAX_EVENTS,
         max_bytes: int | None = DEFAULT_MAX_BYTES,
+        *,
+        retain_tasks: bool = True,
+        share_trace_pool: bool = False,
     ) -> None:
         self._jobs: dict[str, Job] = {}
-        # Ids of finished jobs dropped before their window lapsed (non-replayable ones go as they end), and
-        # when: what ``require_new`` refuses besides the jobs still held.
-        self._finished_ids: dict[str, float] = {}
+        self._pack_queue: asyncio.Queue[tuple[weakref.ReferenceType[Job], int]] | None = None
+        # All jobs have the same retention window. Track them in completion
+        # order so a new request only pays for ids that actually expired.
+        # Non-replayable jobs keep only this entry for the require_new check.
+        self._finished_ids: OrderedDict[str, float] = OrderedDict()
+        self._retain_tasks = retain_tasks
+        self._share_trace_pool = share_trace_pool
+        # Limit synchronous parent decodes per loop turn, even when idle sockets have been reaped.
+        self._cache_reads = asyncio.Semaphore(24) if share_trace_pool else None
         self._retention_secs = retention_secs
         self._max_events = max_events
         self._max_bytes = max_bytes
@@ -282,6 +348,8 @@ class JobStore:
         job_id: str | None = None,
         replayable: bool = True,
         require_new: bool = False,
+        *,
+        encode_event: Callable[[Any], str] | None = None,
     ) -> tuple[str, Job]:
         """Start ``runnable`` on its own task, tracked under ``job_id``.
 
@@ -290,6 +358,8 @@ class JobStore:
         retention window: a caller retrying after a lost response must not start
         the run twice). Pass ``replayable=False`` for a consumer that reads the
         run to completion in one pass and needs no reconnection (see `Job`).
+        With ``encode_event``, readers get the encoded snapshot instead of
+        the original object, so the log need not retain its object graph.
         """
         _job_id: str = job_id if job_id is not None else uuid7(as_type="hex")  # type: ignore
         # `get_job` expires lazily, one id at a time; sweep here as well so the
@@ -305,13 +375,17 @@ class JobStore:
             replayable=replayable,
             max_events=self._max_events,
             max_bytes=self._max_bytes,
+            compact=encode_event is not None,
         )
-        job.task = asyncio.create_task(self._run(runnable, params, job))
-        # A job nobody can reconnect to has nothing to retain, so it goes as
-        # soon as it ends instead of waiting out the window.
-        if not replayable:
-            job.task.add_done_callback(lambda _: self._forget(_job_id, job))
+        task = asyncio.create_task(self._run(runnable, params, job, _job_id, encode_event))
+        job.task = task
+        self._finished_ids.pop(_job_id, None)
         self._jobs[_job_id] = job
+        # An eager task can finish before the store registers it.
+        if job.done:
+            self._index_finished(_job_id, job)
+        # A task cancelled before its coroutine starts never runs _run's finally.
+        task.add_done_callback(lambda _: self._task_done(_job_id, job))
         return _job_id, job
 
     def get_job(self, job_id: str, now: float | None = None) -> Job | None:
@@ -329,7 +403,8 @@ class JobStore:
         if job is None:
             return None
         if job.expired(self._retention_secs, now):
-            self._forget(job_id, job)
+            del self._jobs[job_id]
+            self._finished_ids.pop(job_id, None)
             return None
         return job
 
@@ -348,26 +423,99 @@ class JobStore:
     def reap(self, now: float | None = None) -> None:
         """Forget every job whose retention window has passed."""
         now = time.monotonic() if now is None else now
-        for job_id in [
-            job_id for job_id, job in self._jobs.items() if job.expired(self._retention_secs, now)
-        ]:
-            del self._jobs[job_id]
-        for job_id in [job_id for job_id, at in self._finished_ids.items() if now - at >= self._retention_secs]:
-            del self._finished_ids[job_id]
+        while self._finished_ids:
+            oldest = next(iter(self._finished_ids))
+            if now - self._finished_ids[oldest] < self._retention_secs:
+                break
+            self._finished_ids.popitem(last=False)
+            self._jobs.pop(oldest, None)
 
-    def _forget(self, job_id: str, job: Job) -> None:
-        """Drop ``job_id``, but only while it still refers to ``job``."""
-        if self._jobs.get(job_id) is job:
-            del self._jobs[job_id]
-            # From when it ended, not now: a job dropped once its window lapsed must not refuse its id for another.
-            self._finished_ids[job_id] = job.finished_at if job.finished_at is not None else time.monotonic()
+    def _task_done(self, job_id: str, job: Job) -> None:
+        if not job.done:
+            job.finish()
+            self._index_finished(job_id, job)
+        if not self._retain_tasks:
+            # Keep replay events while releasing the task context and any
+            # cancellation traceback that still references the request.
+            job.task = None
 
-    async def _run(self, runnable, params, job: Job):
+    def _index_finished(self, job_id: str, job: Job) -> None:
+        if self._jobs.get(job_id) is not job:
+            return  # The id was already reused or expired.
+        assert job.finished_at is not None
+        self._finished_ids[job_id] = job.finished_at
+        if not job.replayable:
+            del self._jobs[job_id]
+        elif job._compact and MIN_BYTES <= job._nbytes <= DEFAULT_MAX_BYTES:
+            queue = self._pack_queue
+            if queue is not None and not queue.full():
+                queue.put_nowait((weakref.ref(job), job._nbytes))
+
+    async def pack_finished(self) -> None:
+        """One consumer per HTTP lifespan. Excess work stays readable in plain form."""
+        # Standard-library DEFLATE competed with first text under sustained load.
+        # Leave the original log untouched on installs without the optional codec.
+        if find_spec("zstandard") is None:
+            return
+        queue = self._pack_queue = asyncio.Queue(maxsize=1024)
+        try:
+            while True:
+                # Amortize executor handoffs for bursts without waiting for more jobs.
+                first, size = await queue.get()
+                refs = [first]
+                # Stop collecting once a batch reaches 8 MiB. A single large job
+                # may exceed that, but never combine a burst of 32 MiB logs.
+                while size < 8 * 1024 * 1024 and len(refs) < 16 and not queue.empty():
+                    ref, nbytes = queue.get_nowait()
+                    refs.append(ref)
+                    size += nbytes
+                try:
+                    await self._pack_batch(refs)
+                except Exception:
+                    # An optional space saving must never affect job completion or replay.
+                    logging.getLogger(__name__).exception("Failed to compress replay logs")
+                finally:
+                    for _ in refs:
+                        queue.task_done()
+        finally:
+            self._pack_queue = None
+
+    async def _pack_batch(self, refs: list[weakref.ReferenceType[Job]]) -> None:
+        batch = []
+        for ref in refs:
+            job = ref()
+            if job is not None and not job.expired(self._retention_secs):
+                batch.append((job, job.next_seq, job._entries.copy()))
+        if not batch:
+            return
+
+        def compress():
+            return [pack(entries) for _, _, entries in batch]
+
+        results = await asyncio.to_thread(compress)
+        for (job, seq, _), packed in zip(batch, results, strict=True):
+            if packed is not None and seq == job.next_seq:
+                # Readers already have their own batch. Publish on the event loop in
+                # one step, preserving the original sizes, prefix and cursor floor.
+                job._packed = packed
+                job._entries = []
+
+    async def _run(self, runnable, params, job: Job, job_id: str, encode_event):
         from ..platform._http_session import platform_http_session
 
         try:
-            async with platform_http_session():
+            async with platform_http_session(share_trace_pool=self._share_trace_pool, cache_reads=self._cache_reads):
                 async for event in runnable(**params):
+                    if encode_event is not None:
+                        try:
+                            event = encode_event(event)
+                        except Exception as exc:
+                            # Serialization belongs to the reader. A bad event must not
+                            # abort the producer or look like a successful end of stream.
+                            logging.getLogger(__name__).warning("Could not encode stream event: %s", type(exc).__name__)
+                            job._skip_event()
+                            continue
                     job.append(event)
         finally:
             job.finish()
+            self._index_finished(job_id, job)

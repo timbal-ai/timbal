@@ -102,6 +102,16 @@ async def test_sync_is_the_default_and_adds_no_usage_keys():
     assert not [key for key in output.usage if key.startswith("tracing:")]
 
 
+async def test_sync_metrics_count_successful_writes_and_report_failures(monkeypatch):
+    monkeypatch.setenv(uploads.METRICS_ENV, "1")
+    storage = make_storage(delay=0.005, fail=1)
+    output, _ = await run_agent(storage, rounds=1, per_round=1)
+    assert output.status.code == "success"
+    assert output.usage["tracing:saves"] == len(storage.stored) > 1
+    assert output.usage["tracing:save_failed"] == 1
+    assert output.usage["tracing:wait_ms"] > 0
+
+
 async def test_buffered_coalesces_and_the_end_of_the_run_lands_last():
     storage = make_storage(delay=0.02).configured(durability="buffered", flush_interval_s=0.05)
     output, _ = await run_agent(storage, rounds=4, per_round=3)

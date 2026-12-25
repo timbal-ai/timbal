@@ -12,7 +12,7 @@ Layout:
 
 - ``router`` — model-string dispatch (``_llm_router``)
 - ``registry`` — static per-provider configuration (``_PROVIDERS``)
-- ``clients`` — SDK client cache/resolution, platform proxy fallback, warmup
+- ``clients`` — Provider client cache/resolution, platform proxy fallback, warmup
 - ``retry`` — retry loop for transient provider failures
 
 One module per provider API shape (not per provider; Chat Completions alone
@@ -26,9 +26,8 @@ Each API module builds the request kwargs once per request and returns a
 ``(create_stream, context_label)`` pair consumed by the router's single retry
 loop, so the split adds zero per-chunk overhead.
 
-Provider SDKs (openai, anthropic) are imported lazily — at client resolution
-and error classification, never at package import. They account for ~460ms
-(a third) of ``from timbal import Agent`` otherwise.
+The matching modules in collectors.impl validate stream fragments and collect
+the final message. All three APIs use the pooled HTTPX transport in http_transport.
 """
 
 from .clients import _CLIENT_CACHE, _get_client, _resolve_client, warmup_llm_connection

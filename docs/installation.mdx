@@ -129,14 +129,21 @@ Install the extras used by your application:
 - `timbal[voice]`: WebRTC, audio resampling, and local voice turn detection. Combine with `server` for the [voice playground](/voice/quickstart).
 - `timbal[voice-livekit]`: LiveKit media transport; combine with `server,voice` for live calls with local detection.
 - `timbal[documents]`: PDF, Word, and Excel parsing.
-- `timbal[evals]`: Rich CLI output for evaluations.
+- `timbal[evals]` provides Rich CLI output and the `email!` validator.
 - `timbal[codegen]`: Code generation and formatting tools.
+- `timbal[zstd]` enables Zstandard for platform traces and completed HTTP replay logs.
 - `timbal[all]`: All of the above.
 
 ```bash
 pip install "timbal[server,voice]"
 uv add "timbal[documents,evals]"
 ```
+
+If your own schemas use Pydantic’s `EmailStr`, declare `pydantic[email]` in your application or install `timbal[evals]`. The base and server installs no longer include the email validation package.
+
+Platform trace reads and writes work with the base installation. Install `timbal[server,zstd]` to compress completed server replay logs and enable Zstandard for traces. If another package already installed `zstandard`, Timbal can use it too. By default, uploads use Zstandard when the endpoint advertises support and the codec is installed. Otherwise they use negotiated gzip or plain JSON. Explicit gzip and uncompressed settings still take precedence.
+
+Timbal uses HTTPX for OpenAI and Anthropic models. Install `openai` or `anthropic` separately if your own code imports the provider SDK. Custom streaming endpoints may omit the content type or send `text/event-stream`. Timbal follows same-origin 307 and 308 redirects for generation requests. Configure the final URL when a redirect would change the scheme, host, or port.
 
 CSV and plain text do not require document parser extras. External integration examples may need their own SDKs in addition to Timbal.
 

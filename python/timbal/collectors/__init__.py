@@ -10,20 +10,18 @@ _sdk_collectors_loaded: dict[str, bool] = {"anthropic": False, "openai": False}
 
 
 def _ensure_sdk_collector_for(event: Any) -> None:
-    """Import a provider-SDK collector only when a chunk from that SDK appears.
+    """Load a collector for externally supplied SDK objects.
 
-    A stream chunk's class lives in its SDK's module tree, so the module name
-    prefix identifies the provider without importing anything. This keeps an
-    anthropic-only process from ever importing openai (and vice versa) — the
-    collector modules import their SDK's types at module level.
+    Timbal's HTTP clients import their event classes and register the
+    corresponding collector when the client is first resolved.
     """
     root = type(event).__module__.split(".", 1)[0]
     if _sdk_collectors_loaded.get(root) is False:
         _sdk_collectors_loaded[root] = True
         if root == "anthropic":
-            from .impl import anthropic  # noqa: F811
+            from .impl import messages
         else:
-            from .impl import openai  # noqa: F811
+            from .impl import chat_completions, responses
 
 
 def _ensure_base_collectors_loaded():

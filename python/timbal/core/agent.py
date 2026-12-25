@@ -1745,6 +1745,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         turn: _AgentTurn,
     ) -> AsyncGenerator:
         """Run the dispatch hook on the original calls. Order sends using the targets that will actually run."""
+        # Give pending cancellations a chance to arrive before starting tools.
+        await asyncio.sleep(0)
         hook = turn.run_context._before_tool_dispatch
         if hook is not None:
             await hook(self._path, [(call.id, call.name, call.input) for call in calls])

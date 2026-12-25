@@ -3,19 +3,18 @@ import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from anthropic import AsyncAnthropic
-from openai import AsyncOpenAI
 from pydantic import BaseModel, SecretStr
 from timbal.core.llm import _PROVIDERS, _get_client, _resolve_client
+from timbal.core.llm.http_transport import AnthropicClient, OpenAIClient
+from timbal.errors import APIKeyNotFoundError
+from timbal.state import set_run_context
+from timbal.state.context import RunContext
 
 
 async def _empty_async_stream():
     """Async generator that yields nothing — used as mock LLM response."""
     return
     yield
-from timbal.errors import APIKeyNotFoundError
-from timbal.state import set_run_context
-from timbal.state.context import RunContext
 
 
 @pytest.fixture(autouse=True)
@@ -40,40 +39,40 @@ class TestGetClients:
         from timbal.core.llm import _CLIENT_CACHE
         _CLIENT_CACHE.clear()
 
-        c1 = _get_client(AsyncOpenAI, "key_a", None, "openai")
-        c2 = _get_client(AsyncOpenAI, "key_a", None, "openai")
+        c1 = _get_client(OpenAIClient, "key_a", None, "openai")
+        c2 = _get_client(OpenAIClient, "key_a", None, "openai")
         assert c1 is c2
 
     def test_get_openai_client_different_keys(self):
         from timbal.core.llm import _CLIENT_CACHE
         _CLIENT_CACHE.clear()
 
-        c1 = _get_client(AsyncOpenAI, "key_a", None, "openai")
-        c2 = _get_client(AsyncOpenAI, "key_b", None, "openai")
+        c1 = _get_client(OpenAIClient, "key_a", None, "openai")
+        c2 = _get_client(OpenAIClient, "key_b", None, "openai")
         assert c1 is not c2
 
     def test_get_openai_client_with_base_url(self):
         from timbal.core.llm import _CLIENT_CACHE
         _CLIENT_CACHE.clear()
 
-        c1 = _get_client(AsyncOpenAI, "key", "https://custom.api.com/v1", "groq")
-        c2 = _get_client(AsyncOpenAI, "key", None, "openai")
+        c1 = _get_client(OpenAIClient, "key", "https://custom.api.com/v1", "groq")
+        c2 = _get_client(OpenAIClient, "key", None, "openai")
         assert c1 is not c2
 
     def test_get_anthropic_client_cached(self):
         from timbal.core.llm import _CLIENT_CACHE
         _CLIENT_CACHE.clear()
 
-        c1 = _get_client(AsyncAnthropic, "key_a", None, "anthropic")
-        c2 = _get_client(AsyncAnthropic, "key_a", None, "anthropic")
+        c1 = _get_client(AnthropicClient, "key_a", None, "anthropic")
+        c2 = _get_client(AnthropicClient, "key_a", None, "anthropic")
         assert c1 is c2
 
     def test_get_anthropic_client_different_keys(self):
         from timbal.core.llm import _CLIENT_CACHE
         _CLIENT_CACHE.clear()
 
-        c1 = _get_client(AsyncAnthropic, "key_a", None, "anthropic")
-        c2 = _get_client(AsyncAnthropic, "key_b", None, "anthropic")
+        c1 = _get_client(AnthropicClient, "key_a", None, "anthropic")
+        c2 = _get_client(AnthropicClient, "key_b", None, "anthropic")
         assert c1 is not c2
 
 
@@ -101,18 +100,16 @@ class TestResolveClient:
                 _resolve_client("openai", config, None, None, ctx)
 
     def test_anthropic_returns_anthropic_client(self):
-        from anthropic import AsyncAnthropic
         ctx = _make_run_context()
         config = _PROVIDERS["anthropic"]
         client, _ = _resolve_client("anthropic", config, "key_xyz", None, ctx)
-        assert isinstance(client, AsyncAnthropic)
+        assert isinstance(client, AnthropicClient)
 
     def test_openai_returns_openai_client(self):
-        from openai import AsyncOpenAI
         ctx = _make_run_context()
         config = _PROVIDERS["openai"]
         client, _ = _resolve_client("openai", config, "key_xyz", None, ctx)
-        assert isinstance(client, AsyncOpenAI)
+        assert isinstance(client, OpenAIClient)
 
     def test_platform_proxy_used_when_no_api_key(self):
         from timbal.state.config import PlatformConfig
@@ -137,10 +134,9 @@ class TestResolveClient:
     def test_secretstr_api_key_unwrapped(self):
         """SecretStr is unwrapped before use."""
         ctx = _make_run_context()
-        from openai import AsyncOpenAI
         config = _PROVIDERS["openai"]
         client, _ = _resolve_client("openai", config, "plain_key", None, ctx)
-        assert isinstance(client, AsyncOpenAI)
+        assert isinstance(client, OpenAIClient)
 
 
 class TestLlmRouterProviderValidation:
@@ -1351,7 +1347,7 @@ class TestLlmRouterYieldsChunks:
         async def _one_item():
             yield sentinel
 
-        async def fake_create(**kwargs):
+        async def fake_create(**_kwargs):
             return _one_item()
 
         mock_client = MagicMock()
@@ -1382,7 +1378,7 @@ class TestLlmRouterYieldsChunks:
         async def _one_item():
             yield sentinel
 
-        async def fake_create(**kwargs):
+        async def fake_create(**_kwargs):
             return _one_item()
 
         mock_client = MagicMock()
@@ -1411,7 +1407,7 @@ class TestLlmRouterYieldsChunks:
         async def _one_item():
             yield sentinel
 
-        async def fake_create(**kwargs):
+        async def fake_create(**_kwargs):
             return _one_item()
 
         mock_client = MagicMock()
@@ -1436,8 +1432,8 @@ class TestGetAnthropicClientWithBaseUrl:
         from timbal.core.llm import _CLIENT_CACHE
         _CLIENT_CACHE.clear()
 
-        c_with_url = _get_client(AsyncAnthropic, "key_x", "https://custom.api.com/v1", "anthropic")
-        c_without_url = _get_client(AsyncAnthropic, "key_x", None, "anthropic")
+        c_with_url = _get_client(AnthropicClient, "key_x", "https://custom.api.com/v1", "anthropic")
+        c_without_url = _get_client(AnthropicClient, "key_x", None, "anthropic")
         # Different cache keys, different instances
         assert c_with_url is not c_without_url
 
@@ -1445,6 +1441,6 @@ class TestGetAnthropicClientWithBaseUrl:
         from timbal.core.llm import _CLIENT_CACHE
         _CLIENT_CACHE.clear()
 
-        c1 = _get_client(AsyncAnthropic, "key_y", "https://proxy.example.com", "anthropic")
-        c2 = _get_client(AsyncAnthropic, "key_y", "https://proxy.example.com", "anthropic")
+        c1 = _get_client(AnthropicClient, "key_y", "https://proxy.example.com", "anthropic")
+        c2 = _get_client(AnthropicClient, "key_y", "https://proxy.example.com", "anthropic")
         assert c1 is c2

@@ -32,7 +32,8 @@ from openai.types.responses import (
 )
 from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails, ResponseUsage
 
-from timbal.collectors.impl.openai import ChatCompletionCollector, ResponseCollector
+from timbal.collectors.impl.chat_completions import ChatCompletionCollector
+from timbal.collectors.impl.responses import ResponseCollector
 from timbal.state import set_billing_id, set_call_id, set_run_context
 from timbal.state.context import RunContext
 from timbal.state.tracing.span import Span
@@ -638,7 +639,7 @@ class TestResponseCollectorToolCalls:
         assert isinstance(item, ToolUseDelta)
         assert item.input_delta == '{"q": "test"}'
 
-    def test_function_call_arguments_done_returns_none(self):
+    def test_function_call_arguments_done_emits_missing_arguments_once(self):
         _make_context()
         collector = ResponseCollector(async_gen=_empty_gen(), start=time.perf_counter())
         collector.process(ResponseCreatedEvent(
@@ -651,13 +652,16 @@ class TestResponseCollectorToolCalls:
         collector.process(ResponseOutputItemAddedEvent(
             type="response.output_item.added", output_index=0, item=fn_tool, sequence_number=1,
         ))
-        result = collector.process(ResponseFunctionCallArgumentsDoneEvent(
+        done = ResponseFunctionCallArgumentsDoneEvent(
             type="response.function_call_arguments.done",
             item_id="item_fn_001", output_index=0, arguments='{"q": "test"}', name="search", sequence_number=3,
-        ))
-        assert result is None
+        )
+        result = collector.process(done)
+        assert isinstance(result, ToolUseDelta)
+        assert result.id == "item_fn_001" and result.input_delta == done.arguments
+        assert collector.process(done) is None
 
-    def test_output_item_done_returns_content_block_stop(self):
+    def test_output_item_done_emits_missing_arguments_before_content_block_stop(self):
         _make_context()
         collector = ResponseCollector(async_gen=_empty_gen(), start=time.perf_counter())
         collector.process(ResponseCreatedEvent(
@@ -677,7 +681,11 @@ class TestResponseCollectorToolCalls:
         item = collector.process(ResponseOutputItemDoneEvent(
             type="response.output_item.done", output_index=0, item=fn_tool_done, sequence_number=2,
         ))
-        assert isinstance(item, ContentBlockStop)
+        assert isinstance(item, ToolUseDelta)
+        assert item.id == "item_fn_001" and item.input_delta == fn_tool_done.arguments
+        stop = collector.pop_pending_stream_item()
+        assert isinstance(stop, ContentBlockStop) and stop.id == item.id
+        assert collector.pop_pending_stream_item() is None
 
 
 class TestResponseCollectorReasoning:

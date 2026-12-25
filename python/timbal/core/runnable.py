@@ -1373,6 +1373,24 @@ class Runnable(ABC, BaseModel):
                     threshold_ms=_BLOCKING_HANDLER_WARN_MS,
                 )
 
+    def _publish_stream_item(self, item: Any, run_context: Any, span: Any, event_queue: Any) -> Event:
+        # Nested events have already been logged but still belong in the background transcript.
+        if isinstance(item, BaseEvent):
+            event = item
+        else:
+            event = DeltaEvent(
+                run_id=run_context.id,
+                parent_run_id=run_context.parent_id,
+                path=span.path,
+                call_id=span.call_id,
+                parent_call_id=span.parent_call_id,
+                item=item if isinstance(item, DeltaItem) else Custom(id=span.call_id, data=item),
+            )
+            self._log_event(event)
+        if event_queue:
+            event_queue.put_nowait(event)
+        return event
+
     async def _execute_handler(
         self, validated_input: dict[str, Any], run_context: Any, span: Any, event_queue: Any | None = None
     ) -> AsyncGenerator[tuple[Event | None, Any, Any], None]:
@@ -1401,24 +1419,6 @@ class Runnable(ABC, BaseModel):
             event_queue._handler_aclose = collector.aclose
         yield None, None, collector
 
-        def publish(item):
-            # Nested events have already been logged but still belong in the background transcript.
-            if isinstance(item, BaseEvent):
-                event = item
-            else:
-                event = DeltaEvent(
-                    run_id=run_context.id,
-                    parent_run_id=run_context.parent_id,
-                    path=span.path,
-                    call_id=span.call_id,
-                    parent_call_id=span.parent_call_id,
-                    item=item if isinstance(item, DeltaItem) else Custom(id=span.call_id, data=item),
-                )
-                self._log_event(event)
-            if event_queue:
-                event_queue.put_nowait(event)
-            return event
-
         # A provider can produce several items from the chunk used to choose the collector.
         first_item = collector.process(first)
         pop = getattr(collector, "pop_pending_stream_item", None)
@@ -1427,11 +1427,11 @@ class Runnable(ABC, BaseModel):
             while (item := pop()) is not None:
                 pending.append(item)
             for item in pending:
-                yield publish(item), None, collector
+                yield self._publish_stream_item(item, run_context, span, event_queue), None, collector
         elif first_item is not None:
-            yield publish(first_item), None, collector
+            yield self._publish_stream_item(first_item, run_context, span, event_queue), None, collector
         async for item in collector:
-            yield publish(item), None, collector
+            yield self._publish_stream_item(item, run_context, span, event_queue), None, collector
         yield None, collector.result(), collector
 
     def _record_default_usage(self) -> None:

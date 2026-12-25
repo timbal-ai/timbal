@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+import json
 import time
 from typing import Any
 
@@ -10,43 +13,7 @@ except ImportError:
 from urllib.parse import urlparse
 
 import structlog
-from anthropic.types import (
-    CitationsDelta,
-    CitationsWebSearchResultLocation,
-    InputJSONDelta,
-    RawContentBlockDeltaEvent,
-    RawContentBlockStartEvent,
-    RawContentBlockStopEvent,
-    RawMessageDeltaEvent,
-    RawMessageStartEvent,
-    RawMessageStopEvent,
-    ServerToolUseBlock,
-    SignatureDelta,
-    TextBlock,
-    TextDelta,
-    ThinkingBlock,
-    ThinkingDelta,
-    ToolUseBlock,
-    WebSearchToolResultBlock,
-)
-from anthropic.types.beta import (
-    BetaCitationsDelta,
-    BetaInputJSONDelta,
-    BetaRawContentBlockDeltaEvent,
-    BetaRawContentBlockStartEvent,
-    BetaRawContentBlockStopEvent,
-    BetaRawMessageDeltaEvent,
-    BetaRawMessageStartEvent,
-    BetaRawMessageStopEvent,
-    BetaServerToolUseBlock,
-    BetaSignatureDelta,
-    BetaTextBlock,
-    BetaTextDelta,
-    BetaThinkingBlock,
-    BetaThinkingDelta,
-    BetaToolUseBlock,
-    BetaWebSearchToolResultBlock,
-)
+from pydantic import TypeAdapter
 
 from ...core.models import LONG_CONTEXT_USAGE_SUFFIX, service_tier_usage_suffix, uses_long_context_pricing
 from ...state import get_billing_id, get_run_context
@@ -67,24 +34,19 @@ from ...types.events.delta import ToolUseDelta as TimbalToolUseDelta
 from ...types.message import Message
 from .. import register_collector
 from ..base import BaseCollector
+from . import ProviderEvent, WireFields
 
-# Create a type alias for Anthropic events
-AnthropicEvent = (
-    BetaRawContentBlockStartEvent
-    | BetaRawContentBlockDeltaEvent
-    | BetaRawContentBlockStopEvent
-    | BetaRawMessageStartEvent
-    | BetaRawMessageDeltaEvent
-    | BetaRawMessageStopEvent
-    | RawContentBlockStartEvent
-    | RawContentBlockDeltaEvent
-    | RawContentBlockStopEvent
-    | RawMessageStartEvent
-    | RawMessageDeltaEvent
-    | RawMessageStopEvent
-)
+MESSAGE_EVENTS = {
+    "message_start",
+    "message_delta",
+    "message_stop",
+    "content_block_start",
+    "content_block_delta",
+    "content_block_stop",
+}
 
-logger = structlog.get_logger("timbal.collectors.impl.anthropic")
+
+logger = structlog.get_logger(__name__)
 
 
 def _usage_int(usage: Any, attr: str) -> int | None:
@@ -113,7 +75,7 @@ def _first_usage_int(attr: str, *sources: Any) -> int:
 
 
 @register_collector
-class AnthropicCollector(BaseCollector):
+class MessagesCollector(BaseCollector):
     """Collector for Anthropic streaming events."""
 
     def __init__(self, start: float, **kwargs: Any):
@@ -122,7 +84,7 @@ class AnthropicCollector(BaseCollector):
         self._first_token: float | None = None
         self._output_tokens: int = 0
         self._stop_reason: str | None = None
-        self.content_blocks: set[str] = set()
+        self.content_blocks: dict[int, dict[str, Any]] = {}
         self.content: list[dict[str, Any]] = []
         # ``message_start`` carries the request-side usage (prompt, cache breakdown,
         # ``speed``); ``message_delta`` carries the final cumulative totals. Billing
@@ -133,92 +95,87 @@ class AnthropicCollector(BaseCollector):
     @classmethod
     @override
     def can_handle(cls, event: Any) -> bool:
-        return isinstance(event, AnthropicEvent)
+        return isinstance(event, MessageEvent) or (
+            type(event).__module__.startswith("anthropic.types.") and getattr(event, "type", None) in MESSAGE_EVENTS
+        )
 
     @override
-    def process(self, event: AnthropicEvent) -> Any:
+    def process(self, event: MessageEvent) -> Any:
         """Processes Anthropic streaming events."""
         if self._first_token is None:
             self._first_token = time.perf_counter()
-        if isinstance(event, RawMessageStartEvent | BetaRawMessageStartEvent):
+        if event.type == "message_start":
             return self._handle_message_start(event)
-        elif isinstance(event, RawContentBlockStartEvent | BetaRawContentBlockStartEvent):
+        elif event.type == "content_block_start":
             return self._handle_content_block_start(event)
-        elif isinstance(event, RawContentBlockDeltaEvent | BetaRawContentBlockDeltaEvent):
+        elif event.type == "content_block_delta":
             return self._handle_content_block_delta(event)
-        elif isinstance(event, RawContentBlockStopEvent | BetaRawContentBlockStopEvent):
+        elif event.type == "content_block_stop":
             return self._handle_content_block_stop(event)
-        elif isinstance(event, RawMessageDeltaEvent | BetaRawMessageDeltaEvent):
+        elif event.type == "message_delta":
             return self._handle_message_delta(event)
-        elif isinstance(event, RawMessageStopEvent | BetaRawMessageStopEvent):
+        elif event.type == "message_stop":
             return None
         else:
             logger.warning("Unknown event type", anthropic_event=event)
 
-    def _handle_message_start(self, event: RawMessageStartEvent) -> None:
+    def _handle_message_start(self, event: MessageEvent) -> None:
         """Handle message start events with usage information."""
         self.id = event.message.id
         self.anthropic_model = event.message.model
         self.content = []
-        self._start_usage = event.message.usage
+        self.content_blocks.clear()
+        self._start_usage = getattr(event.message, "usage", None)
 
-    def _handle_content_block_start(self, event: RawContentBlockStartEvent) -> TimbalDeltaItem | None:
+    def _handle_content_block_start(self, event: MessageEvent) -> TimbalDeltaItem | None:
         """Handle content block start events."""
         content_block_id = f"{self.id}-{event.index}"
-        if isinstance(
-            event.content_block, ToolUseBlock | ServerToolUseBlock | BetaToolUseBlock | BetaServerToolUseBlock
-        ):
+        if event.index in self.content_blocks:
+            raise ValueError("Messages content block index already in use")
+        if event.content_block.type in ("tool_use", "server_tool_use"):
+            # Claude normally starts with {}. Some gateways send the complete input here.
+            initial = getattr(event.content_block, "input", {})
+            if not isinstance(initial, dict):
+                raise ValueError("Messages tool input must be an object")
+            arguments = json.dumps(initial, ensure_ascii=False) if initial else ""
             self.content.append(
                 {
                     "type": event.content_block.type,
                     "id": event.content_block.id,
                     "name": event.content_block.name,
-                    "input": "",  # claude sends an empty object here {}
+                    "input": arguments,
                     "block_id": content_block_id,
                 }
             )
-            self.content_blocks.add(content_block_id)
+            self.content_blocks[event.index] = self.content[-1]
             return TimbalToolUse(
                 id=content_block_id,
                 name=event.content_block.name,
-                input="",  # claude sends an empty object here {}
+                input=arguments,
                 is_server_tool_use=event.content_block.type == "server_tool_use",
             )
-        elif isinstance(event.content_block, ThinkingBlock | BetaThinkingBlock):
+        elif event.content_block.type in CustomContent.MESSAGES_ONLY:
+            # Replay in the original order, without emitting opaque data to the stream.
+            block = event.content_block
+            raw = block.model_dump(mode="json", exclude_none=True) if hasattr(block, "model_dump") else dict(block)
+            if block.type != "redacted_thinking":
+                raw = {key: raw[key] for key in ("type", "tool_use_id", "content")}
+            self.content.append(raw)
+        elif event.content_block.type == "thinking":
             self.content.append(
                 {
                     "type": "thinking",
                     "thinking": event.content_block.thinking,
+                    "signature": getattr(event.content_block, "signature", None) or None,
                     "block_id": content_block_id,
                 }
             )
-            self.content_blocks.add(content_block_id)
+            self.content_blocks[event.index] = self.content[-1]
             return TimbalThinking(
                 id=content_block_id,
                 thinking=event.content_block.thinking,
             )
-        elif isinstance(event.content_block, WebSearchToolResultBlock | BetaWebSearchToolResultBlock):
-            if isinstance(event.content_block.content, list):
-                content = [item.model_dump() for item in event.content_block.content]
-            else:
-                content = event.content_block.content.model_dump()
-            # We need to append the web search tool result here so it can be used in subsequent requests
-            self.content.append(
-                {
-                    "type": "web_search_tool_result",
-                    "tool_use_id": event.content_block.tool_use_id,
-                    "content": content,
-                    # We don't add block_id here. Anthropic API blocks unknown params.
-                    # "block_id": content_block_id,
-                }
-            )
-            # TODO Return something so we can print the web search results
-            # self.content_blocks.add(content_block_id)
-            # return TimbalToolResult(
-            #     id=event.content_block.tool_use_id,
-            #     result=content,
-            # )
-        elif isinstance(event.content_block, TextBlock | BetaTextBlock):
+        elif event.content_block.type == "text":
             self.content.append(
                 {
                     "type": "text",
@@ -227,76 +184,68 @@ class AnthropicCollector(BaseCollector):
                     "block_id": content_block_id,
                 }
             )
-            self.content_blocks.add(content_block_id)
+            self.content_blocks[event.index] = self.content[-1]
             return TimbalText(
                 id=content_block_id,
                 text=event.content_block.text,
             )
-        elif getattr(event.content_block, "type", None) == "tool_search_tool_result":
-            # Kept verbatim: the next request must send it back unchanged so the API can
-            # expand its tool_reference blocks into the tools Claude found.
-            block = event.content_block
-            raw = block.model_dump(mode="json", exclude_none=True) if hasattr(block, "model_dump") else dict(block)
-            self.content.append(
-                {"type": "tool_search_tool_result", "tool_use_id": raw["tool_use_id"], "content": raw["content"]}
-            )
         else:
             logger.warning("Unhandled content block start event", raw_content_block_start_event=event)
 
-    def _handle_content_block_delta(self, event: RawContentBlockDeltaEvent) -> TimbalDeltaItem | None:
+    def _handle_content_block_delta(self, event: MessageEvent) -> TimbalDeltaItem | None:
         """Handle content block delta events."""
-        if isinstance(event.delta, InputJSONDelta | BetaInputJSONDelta):
+        content_block = self.content_blocks.get(event.index)
+        if content_block is None:
+            if event.delta.type in _DELTA_FIELDS:
+                raise ValueError("Messages delta without an active content block")
+            return None
+        if event.delta.type == "input_json_delta":
             tool_delta = event.delta.partial_json
-            content_block = self.content[-1]
             content_block["input"] += tool_delta
             return TimbalToolUseDelta(
                 id=content_block["block_id"],
                 input_delta=tool_delta,
             )
-        elif isinstance(event.delta, TextDelta | BetaTextDelta):
+        elif event.delta.type == "text_delta":
             text_delta = event.delta.text
-            content_block = self.content[-1]
             content_block["text"] += text_delta
             return TimbalTextDelta(
                 id=content_block["block_id"],
                 text_delta=text_delta,
             )
-        elif isinstance(event.delta, ThinkingDelta | BetaThinkingDelta):
+        elif event.delta.type == "thinking_delta":
             thinking_delta = event.delta.thinking
-            content_block = self.content[-1]
             content_block["thinking"] += thinking_delta
             return TimbalThinkingDelta(
                 id=content_block["block_id"],
                 thinking_delta=thinking_delta,
             )
-        elif isinstance(event.delta, CitationsDelta | BetaCitationsDelta):
-            if isinstance(event.delta.citation, CitationsWebSearchResultLocation):
-                self.content[-1]["citations"].append(event.delta.citation)  # ? Parse this
+        elif event.delta.type == "citations_delta":
+            if event.delta.citation.type == "web_search_result_location":
+                content_block["citations"].append(event.delta.citation)
             else:
                 logger.warning("Unhandled citation delta event", citation_delta_event=event.delta.citation)
-        elif isinstance(event.delta, SignatureDelta | BetaSignatureDelta):
-            self.content[-1]["signature"] = event.delta.signature
+        elif event.delta.type == "signature_delta":
+            content_block["signature"] = event.delta.signature
             return None
         else:
             logger.warning("Unhandled content block delta event", raw_content_block_delta_event=event)
 
-    def _handle_content_block_stop(self, event: RawContentBlockStopEvent) -> TimbalDeltaItem | None:
+    def _handle_content_block_stop(self, event: MessageEvent) -> TimbalDeltaItem | None:
         """Handle content block stop events."""
-        content_block_id = f"{self.id}-{event.index}"
-        if content_block_id in self.content_blocks:
-            return TimbalContentBlockStop(id=content_block_id)
-        else:
-            return None
+        block = self.content_blocks.pop(event.index, None)
+        return TimbalContentBlockStop(id=block["block_id"]) if block else None
 
-    def _handle_message_delta(self, event: RawMessageDeltaEvent) -> None:
+    def _handle_message_delta(self, event: MessageEvent) -> None:
         """Handle message delta events with output usage information."""
         # Capture stop_reason from the delta event
         # Possible values: 'end_turn', 'max_tokens', 'stop_sequence', 'tool_use', 'pause_turn', 'refusal'
-        if event.delta.stop_reason:
+        if getattr(event.delta, "stop_reason", None):
             self._stop_reason = event.delta.stop_reason
 
-        self._output_tokens = _first_usage_int("output_tokens", event.usage)
-        self._record_usage(delta_usage=event.usage)
+        usage = getattr(event, "usage", None)
+        self._output_tokens = _first_usage_int("output_tokens", usage)
+        self._record_usage(delta_usage=usage)
 
     def _record_usage(self, *, delta_usage: Any = None) -> None:
         """Record this message's billable usage exactly once.
@@ -400,6 +349,9 @@ class AnthropicCollector(BaseCollector):
         content = []
         for content_block in self.content:
             if content_block["type"] == "tool_use":
+                # A cut-off tool header must not become a call with default arguments.
+                if self._stop_reason == "max_tokens" and not content_block["input"].strip():
+                    raise ValueError("Messages stream stopped before the tool arguments arrived")
                 content.append(
                     ToolUseContent(
                         id=content_block["id"],
@@ -416,7 +368,7 @@ class AnthropicCollector(BaseCollector):
                         is_server_tool_use=True,
                     )
                 )
-            elif content_block["type"] in ("web_search_tool_result", "tool_search_tool_result"):
+            elif content_block["type"] in CustomContent.MESSAGES_ONLY:
                 content.append(CustomContent(value=content_block))
             elif content_block["type"] == "thinking":
                 content.append(
@@ -440,3 +392,50 @@ class AnthropicCollector(BaseCollector):
                 raise AssertionError(f"Unknown content block type: {content_block['type']}")
 
         return Message(role="assistant", content=content, stop_reason=self._stop_reason)
+
+
+class _MessageChunk(WireFields, total=False):
+    type: str
+    index: int
+    delta: dict
+    content_block: dict
+
+
+_DELTA_FIELDS = {
+    "text_delta": "text",
+    "input_json_delta": "partial_json",
+    "thinking_delta": "thinking",
+    "signature_delta": "signature",
+}
+
+
+class MessageEvent(ProviderEvent):
+    __slots__ = ()
+    collector = MessagesCollector
+    decoder = TypeAdapter(_MessageChunk)
+
+    @classmethod
+    def decode(cls, event, kind):
+        if kind not in MESSAGE_EVENTS:
+            return None, False
+        if kind.startswith("content_block_") and "index" not in event:
+            raise ValueError(f"Missing index in {kind}")
+        if kind == "content_block_start":
+            block = event.get("content_block", {})
+            if not isinstance(block.get("type"), str):
+                raise ValueError("Missing content block type")
+            if block["type"] == "redacted_thinking" and not isinstance(block.get("data"), str):
+                raise ValueError("Missing redacted thinking data")
+            if block["type"] in ("tool_use", "server_tool_use") and not all(
+                isinstance(block.get(key), str) and block[key] for key in ("id", "name")
+            ):
+                raise ValueError("Incomplete tool use header")
+        if kind == "content_block_delta":
+            delta = event.get("delta", {})
+            if not isinstance(delta.get("type"), str):
+                raise ValueError("Missing content block delta type")
+            field = _DELTA_FIELDS.get(delta["type"])
+            if field and not isinstance(delta.get(field), str):
+                raise ValueError("Invalid content_block_delta fragment")
+        event.setdefault("type", kind)
+        return cls(event), kind == "message_stop"
