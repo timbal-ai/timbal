@@ -17,13 +17,11 @@ from .registry import _PROVIDERS, _ProviderConfig
 
 logger = structlog.get_logger("timbal.core.llm")
 
-# Module-level client cache keyed by (client_class, api_key, base_url, provider).
+# Each SDK client owns an HTTP pool bound to the event loop that uses it.
 # Reusing clients preserves the underlying httpx connection pool, avoiding a
 # fresh TCP+TLS handshake on every LLM call (~200-300ms saved per request).
 # Per-request tracing headers (run_id, call_id) are passed via extra_headers
 # on each individual .create() call instead.
-# Concurrency-safe: all coroutines run on one thread in asyncio; the GIL
-# ensures check-and-assign is atomic (no await between the if and the write).
 # Values are AsyncOpenAI | AsyncAnthropic instances (SDKs imported lazily).
 _CLIENT_CACHE: dict[tuple, Any] = {}
 
@@ -52,8 +50,17 @@ def _get_file_client() -> Any:
 
 
 def _get_client(cls: type, api_key: str, base_url: str | None, provider: str) -> Any:
-    cache_key = (cls, api_key, base_url, provider)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None  # Synchronous client resolution never shares a pool with async requests.
+    cache_key = (cls, api_key, base_url, provider, loop)
     if cache_key not in _CLIENT_CACHE:
+        # A new asyncio.run() must neither use nor keep the previous run's clients.
+        for key in list(_CLIENT_CACHE):
+            owner = key[-1]
+            if owner is not None and owner.is_closed():
+                _CLIENT_CACHE.pop(key, None)
         kwargs: dict[str, Any] = {"api_key": api_key, "default_headers": {"x-provider": provider}}
         if base_url:
             kwargs["base_url"] = base_url
