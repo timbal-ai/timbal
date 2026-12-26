@@ -1273,6 +1273,45 @@ class TestTransientFailures:
             await provider._store(ctx)
         assert [s["seq"] for s in server.patches[-1]["body"]["spans"]] == [1]
 
+    @pytest.mark.parametrize("cache", ["enabled", "disabled", "compression_error"])
+    async def test_delta_cache_is_independent_of_the_durable_save(self, monkeypatch, cache):
+        server = FakePlatform()
+        provider = PlatformTracingProvider.configured(platform_config=CONFIG, deltas=True, compress=True)
+        ctx = self.context(provider, ended=False)
+        ctx._trace["tool"] = {"call_id": "tool", "parent_call_id": "r", "path": "a.tool", "t0": 1, "t1": 2}
+        ctx._trace["tool"].output = "result" * 10000
+        key = provider._target(ctx)[2]
+        if cache == "disabled":
+            monkeypatch.setenv("TIMBAL_TRACE_CACHE_MAX_ENTRIES", "0")
+        monkeypatch.setattr(PlatformTracingProvider, "_recent_max_bytes", 1024)
+        compress = platform_module._compress
+        snapshots = []
+
+        async def track(body, encoding):
+            if "trace" in json.loads(body):
+                snapshots.append(body)
+                if cache == "compression_error":
+                    raise OSError("cache compression failed")
+            return await compress(body, encoding)
+
+        async def request(**kwargs):
+            assert key not in provider._recent  # Never expose a snapshot before its acknowledgement.
+            return await server.request(**kwargs)
+
+        monkeypatch.setattr(platform_module, "_compress", track)
+        with patch("timbal.platform.utils._request", request):
+            await provider._store(ctx)
+            assert not snapshots
+            ctx._trace["r"].t1 = 3
+            await provider._store(ctx)
+        assert len(snapshots) == (0 if cache == "disabled" else 1)
+        assert len(server.patches) == 2 and server.patches[-1]["body"]["spans"] == []
+        assert server.runs[ctx.id]["trace"] == ctx._trace.model_dump()
+        if cache == "enabled":
+            assert provider._recall(key).model_dump() == ctx._trace.model_dump()
+        else:
+            assert provider._recall(key) is None
+
     async def test_compressed_upload_releases_plain_json_before_the_request(self, monkeypatch):
         server = FakePlatform()
         PlatformTracingProvider._host_caps(CONFIG.host).gzip = True

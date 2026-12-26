@@ -10,7 +10,7 @@ import pytest
 from timbal.errors import PlatformError
 from timbal.state.config import PlatformConfig
 from timbal.state.context import RunContext
-from timbal.state.tracing.providers.platform import PlatformTracingProvider, _encode
+from timbal.state.tracing.providers.platform import DELTA_MEDIA_TYPE, PlatformTracingProvider, _encode
 from timbal.utils.serialization import compact_json_bytes
 
 
@@ -46,6 +46,7 @@ def test_trace_encoder_rejects_nonfinite_values(value):
         _encode({"trace": [{"input": value}]})
 
 
+@pytest.mark.parametrize("deltas", [False, True])
 @pytest.mark.parametrize(
     "mode,expected",
     [
@@ -58,7 +59,7 @@ def test_trace_encoder_rejects_nonfinite_values(value):
         ("not_accepted", ["gzip", "gzip"]),
     ],
 )
-async def test_upload_negotiation_and_fallback(mode, expected, monkeypatch):
+async def test_upload_negotiation_and_fallback(mode, expected, deltas, monkeypatch):
     if "zstd" in expected:
         zstd = pytest.importorskip("zstandard")
     if mode == "missing":
@@ -72,10 +73,11 @@ async def test_upload_negotiation_and_fallback(mode, expected, monkeypatch):
         subject={"org_id": "1", "app_id": "2"},
     )
     provider = PlatformTracingProvider.configured(
-        platform_config=config, compress={"forced": True, "disabled": False}.get(mode)
+        platform_config=config, compress={"forced": True, "disabled": False}.get(mode), deltas=deltas
     )
     monkeypatch.setattr(PlatformTracingProvider, "_caps", {})
     monkeypatch.setattr(PlatformTracingProvider, "_recent", OrderedDict())
+    monkeypatch.setattr(PlatformTracingProvider, "_delta_runs", OrderedDict())
     if mode != "disabled":
         # The compressed snapshot fits here, while the original JSON does not.
         monkeypatch.setattr(PlatformTracingProvider, "_recent_max_bytes", 1024)
@@ -88,6 +90,7 @@ async def test_upload_negotiation_and_fallback(mode, expected, monkeypatch):
         "parent_call_id": None,
         "path": "agent",
         "t0": 0,
+        "t1": 1,
         "input": {"text": "é" * 150000},
     }
     original = context._trace.model_dump()
@@ -102,7 +105,9 @@ async def test_upload_negotiation_and_fallback(mode, expected, monkeypatch):
             content = zstd.ZstdDecompressor().decompress(content)
         elif encoding == "gzip":
             content = gzip.decompress(content)
-        assert json.loads(content)["trace"] == original
+        assert headers["Content-Type"] == (DELTA_MEDIA_TYPE if deltas else "application/json")
+        payload = json.loads(content)
+        assert ([payload["root"]] if deltas else payload["trace"]) == original
         return httpx.Response(
             204,
             request=httpx.Request("PATCH", "https://compression.test"),
@@ -116,6 +121,7 @@ async def test_upload_negotiation_and_fallback(mode, expected, monkeypatch):
     assert caps.zstd_rejected == (mode == "rejected")
     assert not caps.gzip_rejected and not caps.delta_rejected
     _, _, key = provider._target(context)
+    assert provider._recent[key][2] == expected[-1]
     first = provider._recall(key)
     assert first.model_dump() == original
     first["root"].input["text"] = "changed"

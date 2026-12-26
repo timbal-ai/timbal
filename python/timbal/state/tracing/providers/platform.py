@@ -1271,6 +1271,7 @@ class PlatformTracingProvider(TracingProvider):
         # Serialized before the await: model_dump() shares the agent's live memory list, which keeps growing
         # while the PATCH is in flight. Same encoding httpx applies to json=.
         root_stored = False
+        cache_body = None
         if delta:
             body, cache_body, sent, root_stored = cls._delta_body(run_context, rev, key, snapshot)
         else:
@@ -1296,9 +1297,16 @@ class PlatformTracingProvider(TracingProvider):
         body_size = len(body)
         try:
             if encoding:
-                # The full-trace cache uses the wire bytes. Release the plain JSON
-                # before waiting for a connection and the platform acknowledgement.
+                # Release both plain buffers before waiting for the platform. A delta needs
+                # its own complete snapshot for the next turn, including previously sent spans.
                 body = await _compress(body, encoding)
+                if cache_body is not None:
+                    try:
+                        cache_body = await _compress(cache_body, encoding)
+                    except Exception:
+                        # A local cache failure must never prevent the durable PATCH.
+                        cache_body = None
+                        logger.warning("platform_trace_cache_compression_failed", run_id=run_context.id)
             with _pooled(), _as_run(run_context):
                 res = await _request(
                     method="PATCH",
@@ -1386,11 +1394,7 @@ class PlatformTracingProvider(TracingProvider):
         elif not delta and key in PlatformTracingProvider._delta_runs:
             # A whole trace replaces the platform's span rows: what they acknowledged is gone.
             PlatformTracingProvider._delta_runs[key].acked.clear()
-        # A full upload can be reused as-is. A delta needs its independently assembled snapshot.
-        if delta:
-            cls._remember(key, snapshot, cache_body)
-        else:
-            cls._remember(key, snapshot, body, encoding)
+        cls._remember(key, snapshot, cache_body if delta else body, encoding)
 
     @classmethod
     def _delta_body(
@@ -1451,7 +1455,7 @@ class PlatformTracingProvider(TracingProvider):
         if rev is not None:
             payload["rev"] = rev
         cache_body = None
-        if ended:
+        if ended and all(cls._recent_limits()):
             cache_body = _encode({"parent_id": run_context.parent_id, "trace": [root_part, *full]})
         return _encode(payload), cache_body, sent, root_stored
 
