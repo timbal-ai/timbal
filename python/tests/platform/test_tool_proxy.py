@@ -9,11 +9,12 @@ from timbal.core.agent import Agent
 from timbal.core.test_model import TestModel
 from timbal.core.tool import Tool
 from timbal.core.workflow import Workflow
-from timbal.errors import PlatformError, ToolProxyUnavailable
+from timbal.errors import CredentialNotAvailable, PlatformError, ToolProxyUnavailable
 from timbal.platform.tool_proxy import build_tool_proxy_headers, execute_tool_proxy
 from timbal.state import RunContext, get_run_context, set_call_id, set_run_context
 from timbal.state.config import PlatformAuth, PlatformAuthType, PlatformConfig, PlatformSubject
 from timbal.state.config_loader import FileConfig
+from timbal.tools import FirecrawlSearch, WebSearch
 from timbal.types.content import ToolUseContent
 from timbal.types.message import Message
 
@@ -707,3 +708,133 @@ async def test_agent_tool_call_no_platform_config_surfaces_credential_error(monk
     assert tool_error is not None
     assert tool_error["type"] == "CredentialNotAvailable"
     assert "Firecrawl credentials not found" in tool_error["message"]
+
+
+# --- The tool's name on the platform ---
+
+
+def _without_credentials() -> None:
+    raise CredentialNotAvailable("Firecrawl", env_vars=["FIRECRAWL_API_KEY"])
+
+
+class _SiteSearch(FirecrawlSearch):
+    """A framework tool under a project's own class and name."""
+
+    name: str = "site_search"
+
+
+class _Lookup(Tool):
+    """A project's own tool. Its declared name means nothing to the platform."""
+
+    name: str = "firecrawl_search"
+
+    def __init__(self, **kwargs) -> None:
+        def _lookup(query: str) -> dict:  # noqa: ARG001
+            _without_credentials()
+
+        super().__init__(handler=_lookup, **kwargs)
+
+
+class _StreamedSearch(FirecrawlSearch):
+    def __init__(self, **kwargs) -> None:
+        async def _search(query: str):
+            _without_credentials()
+            yield query
+
+        Tool.__init__(self, handler=_search, **kwargs)
+
+
+@pytest.mark.parametrize("name", [None, "firecrawl_search", "search"])
+@pytest.mark.parametrize("tool_class", [FirecrawlSearch, _SiteSearch, _StreamedSearch])
+async def test_framework_tool_is_proxied_under_its_own_name(tool_class, name):
+    """Renaming a framework tool must not change what the platform is asked to run."""
+    set_run_context(RunContext(platform_config=_platform_config(), tracing_provider=None))
+    tool = tool_class(tracing_provider=None, **({"name": name} if name else {}))
+
+    with patch("timbal.core.tool.execute_tool_proxy", AsyncMock(return_value={"proxied": True})) as mock_proxy:
+        result = await tool(query="timbal").collect()
+
+    assert result.output == {"proxied": True}
+    mock_proxy.assert_awaited_once()
+    assert mock_proxy.await_args.args[0] == "firecrawl_search"
+    assert mock_proxy.await_args.args[1]["query"] == "timbal"
+    # Traces and usage stay under the name the user gave it.
+    assert result.path == tool.name
+    assert result.usage == {f"{tool.name}:requests": 1}
+
+
+async def test_renamed_workflow_step_is_proxied_under_the_tools_own_name():
+    set_run_context(RunContext(platform_config=_platform_config(), tracing_provider=None))
+    workflow = Workflow(name="digest", tracing_provider=None).step(FirecrawlSearch(name="search"), query="timbal")
+
+    with patch("timbal.platform.tool_proxy._request", new_callable=AsyncMock) as mock_request:
+        mock_request.return_value = MagicMock(json=MagicMock(return_value={"proxied": True}))
+        result = await workflow().collect()
+
+    assert result.output == {"proxied": True}
+    assert mock_request.await_args.args[1] == "orgs/org-1/proxies/v1/tools/firecrawl_search"
+
+
+async def test_renamed_framework_tool_uses_local_credentials_first(monkeypatch):
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-local")
+    set_run_context(RunContext(platform_config=_platform_config(), tracing_provider=None))
+    response = MagicMock(json=MagicMock(return_value={"local": True}))
+
+    with (
+        patch("httpx.AsyncClient.post", AsyncMock(return_value=response)) as mock_post,
+        patch("timbal.core.tool.execute_tool_proxy", new_callable=AsyncMock) as mock_proxy,
+    ):
+        result = await FirecrawlSearch(name="search", tracing_provider=None)(query="timbal").collect()
+
+    assert result.output == {"local": True}
+    assert mock_post.await_args.kwargs["headers"]["Authorization"] == "Bearer fc-local"
+    mock_proxy.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        Tool(name="lookup", handler=lambda query: _without_credentials(), tracing_provider=None),  # noqa: ARG005
+        _Lookup(name="lookup", tracing_provider=None),
+    ],
+    ids=["tool", "subclass"],
+)
+async def test_custom_tool_is_only_proxied_under_the_name_it_was_given(tool):
+    set_run_context(RunContext(platform_config=_platform_config(), tracing_provider=None))
+
+    with patch(
+        "timbal.core.tool.execute_tool_proxy", AsyncMock(side_effect=PlatformError("no proxy", status_code=403))
+    ) as mock_proxy:
+        result = await tool(query="timbal").collect()
+
+    mock_proxy.assert_awaited_once_with("lookup", {"query": "timbal"})
+    assert result.error["type"] == "CredentialNotAvailable"
+
+
+@pytest.mark.parametrize("name", [None, "search"])
+@pytest.mark.parametrize(
+    ("provider", "env_var"),
+    [
+        ("tavily", "TAVILY_API_KEY"),
+        ("scraperapi", "SCRAPERAPI_KEY"),
+        ("cala", "CALA_API_KEY"),
+        ("firecrawl", "FIRECRAWL_API_KEY"),
+    ],
+)
+async def test_web_search_with_a_provider_still_asks_for_its_key(monkeypatch, provider, env_var, name):
+    """``WebSearch(provider=...)`` makes up its name per provider. It runs on the caller's key:
+    the platform has no such tool, so the missing key is what gets reported."""
+    monkeypatch.delenv(env_var, raising=False)
+    set_run_context(RunContext(platform_config=_platform_config(), tracing_provider=None))
+    tool = WebSearch(provider=provider, tracing_provider=None, **({"name": name} if name else {}))
+    assert tool.name == (name or f"{provider}_web_search")
+
+    with patch(
+        "timbal.core.tool.execute_tool_proxy", AsyncMock(side_effect=PlatformError("no proxy", status_code=403))
+    ) as mock_proxy:
+        result = await tool(query="timbal").collect()
+
+    mock_proxy.assert_awaited_once()
+    assert mock_proxy.await_args.args[0] == "web_search"
+    assert result.error["type"] == "CredentialNotAvailable"
+    assert env_var in result.error["message"]

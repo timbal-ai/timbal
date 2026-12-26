@@ -123,7 +123,7 @@ async def test_bound_read_uses_only_the_named_platform_operation(backend, monkey
     monkeypatch.setattr("timbal.tools.sap._bound.execute_tool_proxy", proxy)
     resolve = AsyncMock(side_effect=AssertionError("Bound reads never fetch credentials."))
     monkeypatch.setattr(Integration, "resolve", resolve)
-    tool = SAPBoundRead(integration="123", operation="open_orders", backend=backend)
+    tool = SAPBoundRead(name="open_orders", integration="123", operation="open_orders", backend=backend)
     assert tool.read_only and not tool._log_events
     fields = {"filters", "limit", "offset"}
     params = {"filters": {"ID": "1"}, "limit": 1, "offset": 0}
