@@ -513,7 +513,7 @@ class SqliteTracingProvider(TracingProvider):
                     """
                     SELECT r.parent_id, s.seq, COALESCE(s.span, r.spans)
                     FROM runs AS r LEFT JOIN spans AS s ON s.run_id = r.run_id
-                    WHERE r.run_id = ? ORDER BY s.seq
+                    WHERE r.run_id = ?
                     """,
                     (str(parent_id),),
                 ).fetchall()
@@ -522,6 +522,9 @@ class SqliteTracingProvider(TracingProvider):
             grandparent, seq, first = rows[0]
             if seq is None:
                 return [], first, grandparent
+            # Sort references outside the database lock. ORDER BY builds a temporary
+            # B-tree containing the full JSON histories for these few spans.
+            rows.sort(key=lambda row: row[1])
             return [span for _, _, span in rows], "", grandparent
 
         found = await asyncio.to_thread(_query)
