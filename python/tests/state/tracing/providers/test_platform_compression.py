@@ -10,7 +10,40 @@ import pytest
 from timbal.errors import PlatformError
 from timbal.state.config import PlatformConfig
 from timbal.state.context import RunContext
-from timbal.state.tracing.providers.platform import PlatformTracingProvider
+from timbal.state.tracing.providers.platform import PlatformTracingProvider, _encode
+from timbal.utils.serialization import compact_json_bytes
+
+
+def test_model_timing_fields_keep_the_exact_snapshot_bytes(monkeypatch):
+    payload = {
+        "parent_id": None,
+        "trace": [{"metadata": {"ttft": 0.125, "tps": 17.25}, "input": {"timeout": 300.0, "text": "東京\n"}}],
+    }
+    expected = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    # Provider requests and SQLite keep the existing policy for floats.
+    assert compact_json_bytes(payload) is None
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "dumps", lambda *_args, **_kwargs: pytest.fail("unexpected slow path"))
+        actual = _encode(payload)
+    assert actual == expected
+
+
+@pytest.mark.parametrize("value", [-0.0, 1e-5, 1e-7, 1e17, 5e-324, 2**80, (1, 2)])
+def test_trace_encoding_keeps_stdlib_formatting(value):
+    payload = {"spans": [{"span": {"output": value}}]}
+    assert _encode(payload) == json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+def test_float_checks_are_bounded_across_the_whole_snapshot():
+    payload = {"trace": [{"input": [0.25, 0.5]}, {"output": [0.75]}]}
+    assert compact_json_bytes(payload, max_floats=2) is None
+    assert compact_json_bytes(payload, max_floats=3) == _encode(payload)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_trace_encoder_rejects_nonfinite_values(value):
+    with pytest.raises(ValueError):
+        _encode({"trace": [{"input": value}]})
 
 
 @pytest.mark.parametrize(

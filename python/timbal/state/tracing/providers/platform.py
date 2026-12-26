@@ -1520,6 +1520,12 @@ if hasattr(os, "register_at_fork"):
 
 
 def _encode(payload) -> bytes:
+    from ....utils.serialization import compact_json_bytes
+
+    # Model spans include a few floats for timeouts and timing measurements.
+    encoded = compact_json_bytes(payload, max_floats=32)
+    if encoded is not None:
+        return encoded
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
 

@@ -3,7 +3,7 @@ import contextvars
 import json
 import math
 from ast import literal_eval
-from collections.abc import AsyncGenerator, Generator, Sequence
+from collections.abc import AsyncGenerator, Generator, Iterator, Sequence
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from ..types.message import Message
 
 
-def _plain_json(value: Any) -> bool:
+def _plain_json(value: Any, floats: Iterator[int]) -> bool:
     # Only use the fast encoder for values with identical JSON on the wire.
     # In particular, keep HTTPX's float formatting and non-finite value rejection.
     kind = type(value)
@@ -24,23 +24,27 @@ def _plain_json(value: Any) -> bool:
         return True
     if kind is int:
         return value.bit_length() <= 63
+    if kind is float:
+        # The encoders can spell the same exponent differently. Bound the
+        # per-value checks so numeric arrays fall back to json.dumps quickly.
+        return next(floats, None) is not None and math.isfinite(value) and to_json(value) == repr(value).encode()
     if kind is dict:
         for key, item in value.items():
-            if type(key) is not str or not _plain_json(item):
+            if type(key) is not str or not _plain_json(item, floats):
                 return False
         return True
     if kind is list:
         for item in value:
-            if not _plain_json(item):
+            if not _plain_json(item, floats):
                 return False
         return True
     return False
 
 
-def compact_json_bytes(value: Any) -> bytes | None:
+def compact_json_bytes(value: Any, *, max_floats: int = 0) -> bytes | None:
     """Match compact UTF-8 json.dumps exactly, or leave encoding to the caller."""
     try:
-        if _plain_json(value):
+        if _plain_json(value, iter(range(max_floats))):
             return to_json(value)
     except (ValueError, RecursionError):
         pass
