@@ -75,11 +75,14 @@ async def test_live_cross_provider_auth_fallback(chain, key_scope, monkeypatch):
         assert result.status.code == "success"
         assert "ok" in result.output.collect_text().lower()
         assert len(failures) == len(chain) - 1
-        # Google reports invalid API keys as 400; other providers use 401/403.
+        # Providers report invalid credentials as 400, 401 or 403.
         # Connection errors or invalid model names must not masquerade as auth probes.
         for exc in failures:
             assert getattr(exc, "status_code", None) in (400, 401, 403), type(exc).__name__
-            assert any(word in str(exc).lower() for word in ("key", "auth", "credential")), str(exc)
+            # Some SDK errors expose the provider's plain-text reason only on the body.
+            body = getattr(exc, "body", None)
+            reason = f"{exc} {body}" if isinstance(body, str) else str(exc)
+            assert any(word in reason.lower() for word in ("key", "auth", "credential")), type(exc).__name__
         assert [key[3] for key in clients._CLIENT_CACHE] == list(chain)
     finally:
         for client in clients._CLIENT_CACHE.values():
