@@ -170,6 +170,21 @@ class TestRenewal:
         vad.process(_pcm(2 * FRAME_SAMPLES))
         assert len(fake.calls) == 5  # first quiet frame checked twice, then back to one
 
+    def test_fresh_state_goes_on_when_the_first_one_is_half_deaf(self):
+        class HalfDeaf:
+            def run(self, _outputs, feeds):
+                # Drifted, it hears a loud word and misses the softer one after it.
+                state, level = feeds["state"], feeds["input"][0, -1]
+                heard = level > 0.5 or (level > 0 and state[0, 0, 0] < _RENEW_QUIET_FRAMES)
+                return np.array([[float(heard)]]), state + 1
+
+        vad = SileroVad()
+        vad._session = HalfDeaf()
+        vad.process(_pcm(_RENEW_QUIET_FRAMES * FRAME_SAMPLES, 0))
+        assert vad.process(_pcm(8 * FRAME_SAMPLES, 20_000)) == [1.0] * 8
+        assert vad.process(_pcm(9 * FRAME_SAMPLES, 0)) == [0.0] * 9
+        assert vad.process(_pcm(8 * FRAME_SAMPLES, 5_000)) == [1.0] * 8
+
     def test_reset_discards_recovery(self):
         vad, fake = _vad_with_fake(0.1)
         vad.process(_pcm(FRAME_SAMPLES * (_RENEW_QUIET_FRAMES + 1)))

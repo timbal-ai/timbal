@@ -83,8 +83,8 @@ class SileroVad:
     residual) — use one per audio stream / session. The underlying ort session
     is cached at module level and shared.
 
-    After a long pause, a fresh state can add evidence for speech. It never
-    replaces the continuous state or lowers the probability for a frame.
+    After a long pause a fresh state listens beside the first, and the higher
+    probability counts. It goes on alone once somebody has spoken.
     """
 
     renewal_speech_threshold = 0.5
@@ -121,7 +121,7 @@ class SileroVad:
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._context = np.zeros(_CONTEXT_SAMPLES, dtype=np.float32)
         self._recovery_state: np.ndarray | None = None
-        self._primary_heard_speech = False
+        self._heard_speech = False
         self._quiet_frames = 0
         self._buf = np.zeros(0, dtype=np.float32)
         # Drift-free resampling counters (native samples in, 16k samples out).
@@ -168,11 +168,9 @@ class SileroVad:
             self._context = frame[-_CONTEXT_SAMPLES:]
             p = float(out[0, 0])
 
-            # The continuous pass owns the context and advances on every frame.
-            # Only the extra state is ever renewed.
             if self._quiet_frames == _RENEW_QUIET_FRAMES:
                 self._recovery_state = np.zeros_like(self._state)
-                self._primary_heard_speech = False
+                self._heard_speech = False
                 self._quiet_frames = 0
 
             # Prime once per quiet interval. Skip repeated all-zero inputs on
@@ -181,13 +179,13 @@ class SileroVad:
                 fresh, self._recovery_state = self._session.run(
                     None, {"input": model_input, "state": self._recovery_state, "sr": self._sr_input}
                 )
-                if p >= self.renewal_speech_threshold:
-                    self._primary_heard_speech = True
                 p = max(p, float(fresh[0, 0]))
-                # Finish the word before retiring recovery. If only the fresh
-                # state heard it, keep listening for the caller's next words.
-                if self._primary_heard_speech and p < self.renewal_speech_threshold:
-                    self._recovery_state = None
+                if p >= self.renewal_speech_threshold:
+                    self._heard_speech = True
+                if self._heard_speech and p < self.renewal_speech_threshold:
+                    # The word is over. The first state may still be half deaf,
+                    # and would miss the next one: the fresh one goes on alone.
+                    self._state, self._recovery_state = self._recovery_state, None
 
             probs.append(p)
             self._quiet_frames = 0 if p >= self.renewal_speech_threshold else self._quiet_frames + 1
