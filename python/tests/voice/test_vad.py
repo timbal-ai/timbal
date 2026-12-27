@@ -157,32 +157,29 @@ class TestRenewal:
         for _ in range(2):
             assert vad.process(_pcm(8 * FRAME_SAMPLES) + _pcm(9 * FRAME_SAMPLES, 0)) == [1.0] * 8 + [0.0] * 9
 
-    def test_recovery_skips_repeated_zero_frames_and_retires_after_primary_speech(self):
+    def test_recovery_advances_through_digital_silence(self):
         vad, fake = _vad_with_fake(0.1)
-        n = 3 * _RENEW_QUIET_FRAMES
-        vad.process(_pcm(n * FRAME_SAMPLES, 0))
-        assert len(fake.calls) == n + 2  # one extra inference at frames 63 and 126
-        fake.calls.clear()
-        fake.probability = 0.8
+        vad.process(_pcm((_RENEW_QUIET_FRAMES + 8) * FRAME_SAMPLES, 0))
         vad.process(_pcm(FRAME_SAMPLES))
-        assert len(fake.calls) == 2
-        fake.probability = 0.1
-        vad.process(_pcm(2 * FRAME_SAMPLES))
-        assert len(fake.calls) == 5  # first quiet frame checked twice, then back to one
+        # The next sound must see all eight silent frames in the fresh state.
+        assert [int(call["state"][0, 0, 0]) for call in fake.calls[-2:]] == [_RENEW_QUIET_FRAMES + 8, 8]
 
-    def test_fresh_state_goes_on_when_the_first_one_is_half_deaf(self):
+    @pytest.mark.parametrize("hears_soft_word", ["fresh", "continuous"])
+    @pytest.mark.parametrize("gap_frames", [1, 9])
+    def test_either_state_can_hear_a_soft_followup(self, hears_soft_word: str, gap_frames: int):
         class HalfDeaf:
             def run(self, _outputs, feeds):
-                # Drifted, it hears a loud word and misses the softer one after it.
+                # Both hear the loud word. Only one hears the softer word after the pause.
                 state, level = feeds["state"], feeds["input"][0, -1]
-                heard = level > 0.5 or (level > 0 and state[0, 0, 0] < _RENEW_QUIET_FRAMES)
+                stream = "fresh" if state[0, 0, 0] < _RENEW_QUIET_FRAMES else "continuous"
+                heard = level > 0.5 or (level > 0 and stream == hears_soft_word)
                 return np.array([[float(heard)]]), state + 1
 
         vad = SileroVad()
         vad._session = HalfDeaf()
         vad.process(_pcm(_RENEW_QUIET_FRAMES * FRAME_SAMPLES, 0))
         assert vad.process(_pcm(8 * FRAME_SAMPLES, 20_000)) == [1.0] * 8
-        assert vad.process(_pcm(9 * FRAME_SAMPLES, 0)) == [0.0] * 9
+        assert vad.process(_pcm(gap_frames * FRAME_SAMPLES, 0)) == [0.0] * gap_frames
         assert vad.process(_pcm(8 * FRAME_SAMPLES, 5_000)) == [1.0] * 8
 
     def test_reset_discards_recovery(self):
