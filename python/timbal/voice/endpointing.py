@@ -131,6 +131,11 @@ class VadEndpointer:
     inverse HOLD. Gives the continuation time to cancel the pending endpoint."""
     TEXT_INCOMPLETE_THRESHOLD = 0.4
     """``P(complete)`` below this from the text scorer → treat as incomplete."""
+    RENEW_VAD_QUIET_SECS = 2.0
+    """Quiet after which Silero starts afresh, again every time this much more
+    passes. Its recurrent state drifts on ringing, hum, music or a long silence
+    until it no longer calls a clear voice speech, and only a reset brings it
+    back. Counted from the last speech frame, so never within an utterance."""
 
     def __init__(
         self,
@@ -183,6 +188,8 @@ class VadEndpointer:
         # phonemes and short words would never reach min_speech otherwise.
         self._utterance_speech = 0.0
         self._utterance_active = False
+        # Quiet since the last speech frame or VAD reset (RENEW_VAD_QUIET_SECS).
+        self._quiet_since_renewal = 0.0
         self._pending: asyncio.Task[None] | None = None
         # Unlike the rolling history this cannot forget the caller's first word.
         # None permanently disarms the startup check on speech or a gap.
@@ -291,6 +298,9 @@ class VadEndpointer:
         if not self._started or self._closed:
             return
         try:
+            if self._quiet_since_renewal >= self.RENEW_VAD_QUIET_SECS:
+                self._quiet_since_renewal = 0.0
+                self._vad.reset()
             probs = self._vad.process(chunk)
         except Exception as e:
             self._initial_silence_secs = None
@@ -317,6 +327,7 @@ class VadEndpointer:
                 leaving_pause = self._silence_run > 0.0
                 self._speech_run += _FRAME_SECS
                 self._silence_run = 0.0
+                self._quiet_since_renewal = 0.0
                 if leaving_pause:
                     self._resume_pending = True
                 # Real resumed speech invalidates a pending endpoint: the user
@@ -339,6 +350,7 @@ class VadEndpointer:
                     self._predictor.note_speech()
             else:
                 self._silence_run += _FRAME_SECS
+                self._quiet_since_renewal += _FRAME_SECS
                 self._speech_run = 0.0
                 if (
                     self._predictor is not None
