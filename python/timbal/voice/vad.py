@@ -20,6 +20,7 @@ chunks and receive per-frame probabilities.
 from __future__ import annotations
 
 import asyncio
+import math
 from functools import lru_cache
 
 import numpy as np
@@ -42,8 +43,7 @@ _CONTEXT_SAMPLES = 64
 # On ringing, hum, music or a long silence the recurrent state drifts until a
 # clear voice no longer counts as speech, and only fresh state brings it back.
 # So it is renewed after this many frames in a row without speech (2 s).
-_SPEECH_THRESHOLD = 0.5
-_RENEW_QUIET_FRAMES = 63
+_RENEW_QUIET_FRAMES = math.ceil(2.0 / FRAME_SECS)
 
 
 @lru_cache(maxsize=4)
@@ -87,6 +87,9 @@ class SileroVad:
     The recurrent state is renewed by itself after every 2 s without speech, or
     a long wait would leave the detector deaf. No audio is lost to it.
     """
+
+    renewal_speech_threshold = 0.5
+    """Probability that breaks a quiet stretch. The endpointer supplies its own threshold when attached."""
 
     def __init__(self, model_path: str | None = None) -> None:
         self.model_path = model_path
@@ -170,7 +173,7 @@ class SileroVad:
             self._context = frame[-_CONTEXT_SAMPLES:]
             p = float(out[0, 0])
             probs.append(p)
-            self._quiet_frames = 0 if p >= _SPEECH_THRESHOLD else self._quiet_frames + 1
+            self._quiet_frames = 0 if p >= self.renewal_speech_threshold else self._quiet_frames + 1
             if self._quiet_frames >= _RENEW_QUIET_FRAMES:
                 self._renew_state()
         return probs

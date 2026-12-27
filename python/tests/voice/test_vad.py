@@ -1,12 +1,15 @@
 """Tests for the Silero VAD ONNX streaming wrapper (``timbal[voice]`` extra)."""
 
+import asyncio
 import os
+from unittest.mock import AsyncMock
 
 import pytest
 
 np = pytest.importorskip("numpy", reason="timbal[voice] extra not installed")
 pytest.importorskip("onnxruntime", reason="timbal[voice] extra not installed")
 
+from timbal.voice.endpointing import VadEndpointer  # noqa: E402
 from timbal.voice.vad import (  # noqa: E402
     _CONTEXT_SAMPLES,
     _RENEW_QUIET_FRAMES,
@@ -133,6 +136,43 @@ class TestRenewal:
         for _ in range(200 // frames_per_chunk):  # 6.4 s
             vad.process(_pcm(FRAME_SAMPLES * frames_per_chunk))
         assert self._fresh_frames(fake) == [0, 63, 126, 189]
+
+    @pytest.mark.parametrize("chunk_ms", [20, 32, 40, 64, 128])
+    async def test_short_reply_at_renewal_commits_once(self, chunk_ms: int):
+        class DriftingModel:
+            def run(self, _outputs, feeds):
+                # Lose sensitivity after 40 quiet frames until the recurrent state is reset.
+                state = feeds["state"]
+                frame = feeds["input"][0, -FRAME_SAMPLES:]
+                heard = state[0, 0, 0] < 40 and frame.all()
+                return np.array([[float(heard)]]), np.zeros_like(state) if heard else state + 1
+
+        vad = SileroVad()
+        vad._session = DriftingModel()
+        commit = AsyncMock()
+        ep = VadEndpointer(vad, min_delay_secs=0)
+        ep.bind(score=AsyncMock(return_value=1.0), commit=commit, should_commit=lambda: True)
+        await ep.start(sample_rate=_VAD_SAMPLE_RATE)
+
+        # Speech begins at the renewal boundary, sometimes in the middle of a mic chunk.
+        # All four frames are needed to clear the default 100 ms speech floor.
+        pcm = _pcm(63 * FRAME_SAMPLES, 0) + _pcm(4 * FRAME_SAMPLES) + _pcm(9 * FRAME_SAMPLES, 0)
+        size = chunk_ms * _VAD_SAMPLE_RATE // 1000 * 2
+        for offset in range(0, len(pcm), size):
+            ep.push(pcm[offset : offset + size])
+        await asyncio.sleep(0)
+        assert ep.speech_secs_in_window(2.0) == pytest.approx(0.128)
+        commit.assert_awaited_once()
+        await ep.close()
+
+    async def test_renewal_uses_the_endpointer_speech_threshold(self):
+        vad, fake = _vad_with_fake(0.4)
+        ep = VadEndpointer(vad, speech_threshold=0.3)
+        ep.bind(score=AsyncMock(), commit=AsyncMock(), should_commit=lambda: False)
+        await ep.start(sample_rate=_VAD_SAMPLE_RATE)
+        ep.push(_pcm(FRAME_SAMPLES * (_RENEW_QUIET_FRAMES + 1)))
+        assert self._fresh_frames(fake) == [0]  # 0.4 counts as speech for this call.
+        await ep.close()
 
     def test_state_is_never_renewed_in_speech_or_a_short_pause(self):
         vad, fake = _vad_with_fake()
