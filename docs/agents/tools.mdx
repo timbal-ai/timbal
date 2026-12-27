@@ -288,6 +288,43 @@ verify the owner of an opaque token from the token alone. Verify that mapping wh
 If the account, host, user or authentication method changes, create a new server and auth instance
 and request a fresh decision. Never let a caller supply a different user's identity on resume.
 
+### PrestaShop
+
+22 tools for the [Webservice API](https://devdocs.prestashop-project.org/9/webservice/) of a PrestaShop 1.7, 8 or 9 shop. They import from `timbal.tools`.
+
+- **Read**: `PrestaShopListProducts`, `PrestaShopGetProduct`, `PrestaShopListStock`, `PrestaShopListCategories`, `PrestaShopGetCategory`, `PrestaShopListCustomers`, `PrestaShopGetCustomer`, `PrestaShopListOrders`, `PrestaShopGetOrder` and `PrestaShopListOrderStates`. For any other resource, such as addresses, carriers or manufacturers, use `PrestaShopListResource` and `PrestaShopGetResource`. `PrestaShopListAvailableResources` shows what the key can do.
+- **Write**: `PrestaShopCreateProduct`, `PrestaShopUpdateProduct`, `PrestaShopDeleteProduct`, `PrestaShopUpdateStock`, `PrestaShopCreateCategory`, `PrestaShopUpdateCategory`, `PrestaShopCreateCustomer`, `PrestaShopUpdateCustomer` and `PrestaShopUpdateOrderState`.
+
+```python
+from timbal import Agent
+from timbal.tools import PrestaShopListOrders, PrestaShopListStock, PrestaShopUpdateStock
+
+agent = Agent(
+    name="shop_agent",
+    model="openai/gpt-6.1-terra",
+    tools=[
+        PrestaShopListOrders(),
+        PrestaShopListStock(),
+        PrestaShopUpdateStock(requires_approval=True),
+    ],
+)
+```
+
+Turn on the Webservice and create a key in the back office, under **Advanced Parameters > Webservice**. `api_key` and `shop_url` each resolve tool field → `Integration("prestashop")` → env: `PRESTASHOP_API_KEY` and `PRESTASHOP_SHOP_URL`. The environment is not read when there is an integration. `shop_url` is the address of the shop, including its folder if it has one, and must be the one the shop itself uses: redirects are not followed.
+
+<Warning>
+The permissions of the key are the real boundary. PrestaShop grants each resource and method separately, so give the key only what the agent needs, and put write tools behind `requires_approval`. See [Approval gates](/human-in-the-loop/approval-gates).
+</Warning>
+
+- **Lists** return `items`, `count`, `has_more` and `next_offset`. PrestaShop gives no total.
+- **Texts** come by language id, such as `{"1": "Mug", "2": "Taza"}`. Updates take them the same way and leave the other languages alone. Pass `language_id` to read a single language as plain text.
+- **Several shops**: pass `shop_id` as an argument, or set it on the tool to keep the agent on that shop. Shop groups are not supported.
+- **Private fields**, such as password hashes and account keys, are never returned. The generic readers refuse `configurations`, which holds the settings of the shop.
+- **PrestaShop 1.7** has no partial update, so update tools read the whole record and send it back. A change made by someone else in between is lost.
+- **What to grant for writes**: updates need `PATCH` on the resource from version 8, and `PUT` on 1.7. Creating needs `POST` and deleting needs `DELETE`. Grant `GET` too, since most write tools read first. `PrestaShopUpdateStock` works on `stock_availables`. `PrestaShopUpdateOrderState` needs `GET` on `orders` and `order_states`, and `POST` on `order_histories`.
+
+Images, order creation and creating combinations are not covered, nor is the separate Admin API of PrestaShop 9.
+
 ## Agent as a Tool
 
 You can use an Agent as a tool within another Agent, enabling hierarchical agent compositions where specialized agents handle specific tasks.
