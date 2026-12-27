@@ -288,6 +288,66 @@ verify the owner of an opaque token from the token alone. Verify that mapping wh
 If the account, host, user or authentication method changes, create a new server and auth instance
 and request a fresh decision. Never let a caller supply a different user's identity on resume.
 
+### Odoo
+
+49 tools for the [external API](https://www.odoo.com/documentation/20.0/developer/reference/external_api.html) of Odoo 16 to 20. They import from `timbal.tools`.
+
+- **Contacts and CRM**: `OdooListContacts`, `OdooCreateContact`, `OdooUpdateContact`, `OdooListOpportunities`, `OdooCreateOpportunity`, `OdooUpdateOpportunity` and `OdooCloseOpportunity`.
+- **Sales**: `OdooListSalesOrders`, `OdooGetSalesOrder`, `OdooCreateQuotation`, `OdooUpdateQuotation`, `OdooSendQuotation`, `OdooConfirmSalesOrder`, `OdooCancelSalesOrder` and `OdooInvoiceSalesOrder`.
+- **Invoices**: `OdooListInvoices`, `OdooGetInvoice`, `OdooCreateInvoice`, `OdooPostInvoice`, `OdooSendInvoice`, `OdooRegisterPayment` and `OdooCreateCreditNote`.
+- **Products, stock and purchases**: `OdooListProducts`, `OdooCreateProduct`, `OdooUpdateProduct`, `OdooListStock`, `OdooSetStock`, `OdooListPurchaseOrders`, `OdooGetPurchaseOrder`, `OdooCreatePurchaseOrder` and `OdooConfirmPurchaseOrder`.
+- **Projects**: `OdooListProjects`, `OdooListTasks`, `OdooCreateTask` and `OdooUpdateTask`.
+- **History of a record**: `OdooListMessages`, `OdooAddNote`, `OdooSendMessage` and `OdooScheduleActivity`.
+- **Any other model**, yours included: `OdooListModels`, `OdooDescribeModel`, `OdooSearchRecords`, `OdooGetRecords`, `OdooSummarizeRecords`, `OdooCreateRecord`, `OdooUpdateRecords` and `OdooArchiveRecords`.
+- **The server**: `OdooGetServer` and `OdooListUsers`.
+
+```python
+from timbal import Agent
+from timbal.tools import OdooConfirmSalesOrder, OdooCreateQuotation, OdooListContacts, OdooListProducts
+
+agent = Agent(
+    name="sales_agent",
+    model="openai/gpt-6.1-terra",
+    tools=[
+        OdooListContacts(),
+        OdooListProducts(),
+        OdooCreateQuotation(),
+        OdooConfirmSalesOrder(requires_approval=True),
+    ],
+)
+```
+
+Create the API key in the **Preferences** of its user, under **Security** (**Account Security** up to Odoo 18). The tools can do what that user can, so give the agent a user of its own with access to the areas it works in. It does not need to be an administrator. Since Odoo 20 a key can be read-only, which is enough for the read tools.
+
+| Field | Environment | |
+|---|---|---|
+| `url` | `ODOO_URL` | Address of the server, such as `https://example.odoo.com`. Plain HTTP only works inside a private network. |
+| `api_key` | `ODOO_API_KEY` | The key. |
+| `database` | `ODOO_DATABASE` | Needed up to Odoo 18. Since 19, only if the server has several. |
+| `username` | `ODOO_USERNAME` | Login of the user of the key. Needed up to Odoo 18. |
+
+Each one resolves tool field → `Integration("odoo")` → env, and the environment is not read when there is an integration. The version of the server is detected: Odoo 19 and later use JSON-2, and the earlier ones JSON-RPC. If the server hides its version, set `server_version`.
+
+<Warning>
+On Odoo Online the external API is only part of the [Custom plan](https://www.odoo.com/pricing-plan). With One App Free or Standard these tools cannot connect.
+</Warning>
+
+<Warning>
+`OdooPostInvoice` enters an invoice in the accounts with its final number and, depending on the country and the company's settings, reports it to the tax agency. These tools cannot undo it. `OdooSendQuotation`, `OdooSendInvoice` and `OdooSendMessage` email people outside the company. Put these tools, and the ones that confirm orders, behind `requires_approval`. See [Approval gates](/human-in-the-loop/approval-gates).
+</Warning>
+
+The tools for any model do not open users, groups, keys, settings, server code or messages, even if the key could. That includes going through a relation, as in `partner_id.user_ids.login`, and fields that hold a secret or that only administrators see. They cannot call methods, change the status of a document, delete anything or write the bank accounts of a contact. To limit them further, list the models: `OdooSearchRecords(models=["sale.order", "stock.picking"])`. A link to a record of any other model then shows its id and not its name. Do it if Odoo has modules that keep secrets under names of their own.
+
+- **Companies**: `company_id` on a tool pins it to one company. Otherwise a call can choose one, and changes to a record are made in the company of the record. Those of a record shared by all, such as the cost of a product, in the user's own.
+- **Dates** go out and come in with the time zone of the user. On Windows, install the `tzdata` package.
+- **Languages**: names come in the user's language, or in the one a call asks for with `language`.
+- **Fields** such as `tax_ids` keep one name in these tools whatever the version calls them.
+- **Tax ids of people** are hidden in `OdooListContacts` unless the call asks for them.
+- **Lists** return `items`, `count`, `has_more` and `next_offset`.
+- **Odoo Online** asks for about one call per second and none in parallel. A tool makes up to a dozen, one after another.
+
+Files, deleting, undoing a validated invoice, receiving and delivering goods, manufacturing and payroll are not covered.
+
 ## Agent as a Tool
 
 You can use an Agent as a tool within another Agent, enabling hierarchical agent compositions where specialized agents handle specific tasks.
