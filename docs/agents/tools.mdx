@@ -242,6 +242,47 @@ agent = Agent(
 
 Connect workflows and agents to HANA Cloud, published application APIs, CDS, SAP-managed agents and deterministic GUI scripts. [SAP framework tools](/agents/sap)
 
+### WooCommerce
+
+30 tools for the [REST API v3](https://developer.woocommerce.com/docs/apis/rest-api/) of a WooCommerce shop. They import from `timbal.tools`.
+
+- **Read**: `WooCommerceGetStore`, `WooCommerceListProducts`, `WooCommerceGetProduct`, `WooCommerceListVariations`, `WooCommerceListTerms` (categories, tags, brands, shipping classes and attributes), `WooCommerceListOrders`, `WooCommerceGetOrder`, `WooCommerceListCustomers`, `WooCommerceListCoupons`, `WooCommerceListReviews`, `WooCommerceGetSalesReport` and `WooCommerceListProductSales`.
+- **Write the catalog**: `WooCommerceCreateProduct`, `WooCommerceUpdateProduct`, `WooCommerceCreateVariation`, `WooCommerceUpdateVariation`, `WooCommerceUpdateStock`, `WooCommerceCreateTerm`, `WooCommerceUpdateTerm`, `WooCommerceCreateCoupon`, `WooCommerceUpdateCoupon`, `WooCommerceModerateReview` and `WooCommerceMoveToTrash`.
+- **Write orders and customers**: `WooCommerceCreateOrder`, `WooCommerceUpdateOrder`, `WooCommerceUpdateOrderStatus`, `WooCommerceAddOrderNote`, `WooCommerceRefundOrder`, `WooCommerceCreateCustomer` and `WooCommerceUpdateCustomer`.
+
+```python
+from timbal import Agent
+from timbal.tools import WooCommerceGetOrder, WooCommerceListOrders, WooCommerceRefundOrder
+
+agent = Agent(
+    name="shop_agent",
+    model="openai/gpt-6.1-terra",
+    tools=[
+        WooCommerceListOrders(),
+        WooCommerceGetOrder(),
+        WooCommerceRefundOrder(requires_approval=True),
+    ],
+)
+```
+
+Create a key in **WooCommerce > Settings > Advanced > REST API**. `Read` is enough for the read tools and the others need `Read/Write`. The key acts with the role of its user: Shop manager is enough. `consumer_key`, `consumer_secret` and `shop_url` each resolve tool field → `Integration("woocommerce")` → env: `WOOCOMMERCE_CONSUMER_KEY`, `WOOCOMMERCE_CONSUMER_SECRET` and `WOOCOMMERCE_SHOP_URL`. The environment is not read when there is an integration.
+
+`shop_url` is the HTTPS address of the shop, with its folder if it has one, such as `https://example.com/shop`. If the shop has plain permalinks, write it as `https://example.com/?rest_route=/`. Redirects are not followed, and plain HTTP is refused.
+
+<Warning>
+`WooCommerceRefundOrder` only records the refund unless the call sets `return_money`. Then the payment provider sends the money back, which cannot be undone. WooCommerce also emails customers on its own when an order changes status, is refunded or gets a note for them, and the API cannot turn that off. Put these tools behind `requires_approval`. See [Approval gates](/human-in-the-loop/approval-gates).
+</Warning>
+
+- **Lists** return `items`, `count`, `total`, `page` and `next_page`.
+- **Lists inside a product**, such as `images`, `category_ids` or `attributes`, replace the ones it had. `custom_fields` and addresses change only the parts given.
+- **`not_saved`** in the answer of a product or variation lists what the shop dropped without an error, such as an unknown category.
+- **Dates** are in the shop's time zone.
+- **Products and coupons of an order** can only change while it is pending or on hold.
+- **Sales reports** need WooCommerce Analytics turned on. New shops add their orders to it in batches: `updates` says until when the figures are complete.
+- **A server that drops the `Authorization` header** answers that it does not recognise the key. `query_string_auth=True` on the tool sends the key in the address instead. It stays out of Timbal's traces, logs and errors, but the shop's access log will hold it.
+
+Writing reviews, permanent deletion, batch requests, webhooks and changing the settings of the shop, its taxes or its shipping are not covered.
+
 ### Snowflake
 
 `SnowflakeQuery`, `SnowflakeExecute`, `SnowflakeListTables`, `SnowflakeDescribeTable`, and `SnowflakeInsertRows` run against Snowflake. `SnowflakeQuery` is read-only (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `LIST`). `SnowflakeExecute` runs writes and DDL — prefer `SnowflakeQuery` for reads. `SnowflakeListTables` and `SnowflakeDescribeTable` inspect tables and views. `SnowflakeInsertRows` inserts rows.
