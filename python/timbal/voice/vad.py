@@ -20,6 +20,7 @@ chunks and receive per-frame probabilities.
 from __future__ import annotations
 
 import asyncio
+import math
 from functools import lru_cache
 
 import numpy as np
@@ -38,6 +39,10 @@ FRAME_SECS = FRAME_SAMPLES / _VAD_SAMPLE_RATE  # 0.032
 # ...preceded by 64 samples of context from the previous frame (the official
 # wrapper concatenates them; the recurrent state alone is not enough).
 _CONTEXT_SAMPLES = 64
+
+# Long stretches of ringing or hum can make the recurrent model miss the
+# next voice. Try a fresh state alongside the original after 2 s of quiet.
+_RENEW_QUIET_FRAMES = math.ceil(2.0 / FRAME_SECS)
 
 
 @lru_cache(maxsize=4)
@@ -77,19 +82,21 @@ class SileroVad:
     Instances hold per-stream mutable state (recurrent state, context, sample
     residual) — use one per audio stream / session. The underlying ort session
     is cached at module level and shared.
+
+    After two seconds of quiet, a second state scores the same frames, including
+    silence. Only this state restarts on subsequent long pauses. Taking the
+    higher probability preserves the continuous detector's speech evidence.
     """
+
+    renewal_speech_threshold = 0.5
+    """Probability that breaks a quiet stretch. The endpointer supplies its own threshold when attached."""
 
     def __init__(self, model_path: str | None = None) -> None:
         self.model_path = model_path
         self._session: ort.InferenceSession | None = None
         self._sample_rate = _VAD_SAMPLE_RATE
         self._sr_input = np.array(_VAD_SAMPLE_RATE, dtype=np.int64)
-        self._state = np.zeros((2, 1, 128), dtype=np.float32)
-        self._context = np.zeros(_CONTEXT_SAMPLES, dtype=np.float32)
-        self._buf = np.zeros(0, dtype=np.float32)
-        # Drift-free resampling counters (native samples in, 16k samples out).
-        self._in_total = 0
-        self._out_total = 0
+        self._reset_stream()
 
     async def start(self, *, sample_rate: int) -> None:
         """Resolve the checkpoint (downloading off the event loop) and reset state."""
@@ -109,9 +116,15 @@ class SileroVad:
 
     def reset(self) -> None:
         """Clear recurrent state, context, and buffered samples."""
+        self._reset_stream()
+
+    def _reset_stream(self) -> None:
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._context = np.zeros(_CONTEXT_SAMPLES, dtype=np.float32)
+        self._recovery_state: np.ndarray | None = None
+        self._quiet_frames = 0
         self._buf = np.zeros(0, dtype=np.float32)
+        # Drift-free resampling counters (native samples in, 16k samples out).
         self._in_total = 0
         self._out_total = 0
 
@@ -153,5 +166,20 @@ class SileroVad:
                 {"input": model_input, "state": self._state, "sr": self._sr_input},
             )
             self._context = frame[-_CONTEXT_SAMPLES:]
-            probs.append(float(out[0, 0]))
+            p = float(out[0, 0])
+
+            if self._quiet_frames == _RENEW_QUIET_FRAMES:
+                self._recovery_state = np.zeros_like(self._state)
+                self._quiet_frames = 0
+
+            # Either state can be the only one to hear the next word. Advance
+            # both on every frame, including silence between words.
+            if self._recovery_state is not None:
+                fresh, self._recovery_state = self._session.run(
+                    None, {"input": model_input, "state": self._recovery_state, "sr": self._sr_input}
+                )
+                p = max(p, float(fresh[0, 0]))
+
+            probs.append(p)
+            self._quiet_frames = 0 if p >= self.renewal_speech_threshold else self._quiet_frames + 1
         return probs

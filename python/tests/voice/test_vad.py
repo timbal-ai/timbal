@@ -1,14 +1,18 @@
 """Tests for the Silero VAD ONNX streaming wrapper (``timbal[voice]`` extra)."""
 
+import asyncio
 import os
+from unittest.mock import AsyncMock
 
 import pytest
 
 np = pytest.importorskip("numpy", reason="timbal[voice] extra not installed")
 pytest.importorskip("onnxruntime", reason="timbal[voice] extra not installed")
 
+from timbal.voice.endpointing import VadEndpointer  # noqa: E402
 from timbal.voice.vad import (  # noqa: E402
     _CONTEXT_SAMPLES,
+    _RENEW_QUIET_FRAMES,
     _VAD_SAMPLE_RATE,
     FRAME_SAMPLES,
     SileroVad,
@@ -30,11 +34,13 @@ class _FakeVadOrtSession:
         self.calls.append({k: v.copy() for k, v in feeds.items()})
         return [
             np.array([[self.probability]], dtype=np.float32),
-            np.ones((2, 1, 128), dtype=np.float32) * len(self.calls),
+            feeds["state"] + 1,  # Frame count in this particular stream.
         ]
 
 
-def _vad_with_fake(probability: float = 0.7, sample_rate: int = _VAD_SAMPLE_RATE) -> tuple[SileroVad, _FakeVadOrtSession]:
+def _vad_with_fake(
+    probability: float = 0.7, sample_rate: int = _VAD_SAMPLE_RATE
+) -> tuple[SileroVad, _FakeVadOrtSession]:
     vad = SileroVad()
     fake = _FakeVadOrtSession(probability)
     vad._session = fake
@@ -111,6 +117,159 @@ class TestContextAndState:
         vad.process(_pcm(FRAME_SAMPLES))
         assert not fake.calls[-1]["input"][0][:_CONTEXT_SAMPLES].any()
         assert not fake.calls[-1]["state"].any()
+
+
+class TestRenewal:
+    """A fresh state can add speech without erasing any of the continuous detector's evidence."""
+
+    @staticmethod
+    def _fresh_frames(fake: _FakeVadOrtSession) -> list[int]:
+        # Each recovery pass follows the continuous pass on the same input.
+        return [
+            int(fake.calls[i - 1]["state"][0, 0, 0])
+            for i, call in enumerate(fake.calls)
+            if i and not call["state"].any()
+        ]
+
+    def test_short_reply_is_preserved_when_only_the_continuous_state_hears_it(self):
+        class WarmModel:
+            def run(self, _outputs, feeds):
+                state = feeds["state"]
+                heard = state[0, 0, 0] >= _RENEW_QUIET_FRAMES and feeds["input"][0, -1] > 0
+                return np.array([[0.9 if heard else 0.1]]), state + 1
+
+        vad = SileroVad()
+        vad._session = WarmModel()
+        quiet = _pcm(_RENEW_QUIET_FRAMES * FRAME_SAMPLES, 0)
+        # Losing one of eight frames drops this reply below the 250 ms interruption threshold.
+        assert vad.process(quiet + _pcm(8 * FRAME_SAMPLES))[-8:] == pytest.approx([0.9] * 8)
+
+    def test_recovery_keeps_listening_if_the_primary_is_still_deaf(self):
+        class MissedWords:
+            def run(self, _outputs, feeds):
+                state = feeds["state"]
+                heard = state[0, 0, 0] < _RENEW_QUIET_FRAMES and feeds["input"][0, -1] > 0
+                return np.array([[float(heard)]]), state + 1
+
+        vad = SileroVad()
+        vad._session = MissedWords()
+        vad.process(_pcm(_RENEW_QUIET_FRAMES * FRAME_SAMPLES, 0))
+        for _ in range(2):
+            assert vad.process(_pcm(8 * FRAME_SAMPLES) + _pcm(9 * FRAME_SAMPLES, 0)) == [1.0] * 8 + [0.0] * 9
+
+    def test_recovery_advances_through_digital_silence(self):
+        vad, fake = _vad_with_fake(0.1)
+        vad.process(_pcm((_RENEW_QUIET_FRAMES + 8) * FRAME_SAMPLES, 0))
+        vad.process(_pcm(FRAME_SAMPLES))
+        # The next sound must see all eight silent frames in the fresh state.
+        assert [int(call["state"][0, 0, 0]) for call in fake.calls[-2:]] == [_RENEW_QUIET_FRAMES + 8, 8]
+
+    @pytest.mark.parametrize("hears_soft_word", ["fresh", "continuous"])
+    @pytest.mark.parametrize("gap_frames", [1, 9])
+    def test_either_state_can_hear_a_soft_followup(self, hears_soft_word: str, gap_frames: int):
+        class HalfDeaf:
+            def run(self, _outputs, feeds):
+                # Both hear the loud word. Only one hears the softer word after the pause.
+                state, level = feeds["state"], feeds["input"][0, -1]
+                stream = "fresh" if state[0, 0, 0] < _RENEW_QUIET_FRAMES else "continuous"
+                heard = level > 0.5 or (level > 0 and stream == hears_soft_word)
+                return np.array([[float(heard)]]), state + 1
+
+        vad = SileroVad()
+        vad._session = HalfDeaf()
+        vad.process(_pcm(_RENEW_QUIET_FRAMES * FRAME_SAMPLES, 0))
+        assert vad.process(_pcm(8 * FRAME_SAMPLES, 20_000)) == [1.0] * 8
+        assert vad.process(_pcm(gap_frames * FRAME_SAMPLES, 0)) == [0.0] * gap_frames
+        assert vad.process(_pcm(8 * FRAME_SAMPLES, 5_000)) == [1.0] * 8
+
+    def test_reset_discards_recovery(self):
+        vad, fake = _vad_with_fake(0.1)
+        vad.process(_pcm(FRAME_SAMPLES * (_RENEW_QUIET_FRAMES + 1)))
+        vad.reset()
+        fake.calls.clear()
+        vad.process(_pcm(FRAME_SAMPLES))
+        assert len(fake.calls) == 1
+        assert not fake.calls[0]["state"].any()
+
+    @pytest.mark.parametrize("frames_per_chunk", [1, 2, 4, 200])
+    def test_state_is_renewed_after_two_quiet_seconds_and_again(self, frames_per_chunk: int):
+        # Between two frames, wherever the chunk ends: the next one may be the first of the reply.
+        vad, fake = _vad_with_fake(0.1)
+        for _ in range(200 // frames_per_chunk):  # 6.4 s
+            vad.process(_pcm(FRAME_SAMPLES * frames_per_chunk))
+        assert self._fresh_frames(fake) == [63, 126, 189]
+
+    @pytest.mark.parametrize("chunk_ms", [20, 32, 40, 64, 128])
+    async def test_short_reply_at_renewal_commits_once(self, chunk_ms: int):
+        class DriftingModel:
+            def run(self, _outputs, feeds):
+                # Lose sensitivity after 40 quiet frames until the recurrent state is reset.
+                state = feeds["state"]
+                frame = feeds["input"][0, -FRAME_SAMPLES:]
+                heard = state[0, 0, 0] < 40 and frame.all()
+                return np.array([[float(heard)]]), np.zeros_like(state) if heard else state + 1
+
+        vad = SileroVad()
+        vad._session = DriftingModel()
+        commit = AsyncMock()
+        ep = VadEndpointer(vad, min_delay_secs=0)
+        ep.bind(score=AsyncMock(return_value=1.0), commit=commit, should_commit=lambda: True)
+        await ep.start(sample_rate=_VAD_SAMPLE_RATE)
+
+        # Speech begins at the renewal boundary, sometimes in the middle of a mic chunk.
+        # All four frames are needed to clear the default 100 ms speech floor.
+        pcm = _pcm(63 * FRAME_SAMPLES, 0) + _pcm(4 * FRAME_SAMPLES) + _pcm(9 * FRAME_SAMPLES, 0)
+        size = chunk_ms * _VAD_SAMPLE_RATE // 1000 * 2
+        for offset in range(0, len(pcm), size):
+            ep.push(pcm[offset : offset + size])
+        await asyncio.sleep(0)
+        assert ep.speech_secs_in_window(2.0) == pytest.approx(0.128)
+        commit.assert_awaited_once()
+        await ep.close()
+
+    async def test_renewal_uses_the_endpointer_speech_threshold(self):
+        vad, fake = _vad_with_fake(0.4)
+        ep = VadEndpointer(vad, speech_threshold=0.3)
+        ep.bind(score=AsyncMock(), commit=AsyncMock(), should_commit=lambda: False)
+        await ep.start(sample_rate=_VAD_SAMPLE_RATE)
+        ep.push(_pcm(FRAME_SAMPLES * (_RENEW_QUIET_FRAMES + 1)))
+        assert self._fresh_frames(fake) == []  # 0.4 counts as speech for this call.
+        await ep.close()
+
+    def test_state_is_never_renewed_in_speech_or_a_short_pause(self):
+        vad, fake = _vad_with_fake()
+        for _ in range(5):
+            fake.probability = 0.5
+            vad.process(_pcm(FRAME_SAMPLES * 100))
+            fake.probability = 0.49
+            vad.process(_pcm(FRAME_SAMPLES * (_RENEW_QUIET_FRAMES - 1)))
+        assert self._fresh_frames(fake) == []
+        vad.process(_pcm(FRAME_SAMPLES * 2))
+        assert self._fresh_frames(fake) == [len(fake.calls) - 2]
+
+    @pytest.mark.parametrize("sample_rate", [16_000, 8_000, 44_100, 48_000])
+    def test_renewal_loses_no_audio(self, sample_rate: int):
+        audio = np.random.default_rng(0).integers(-20_000, 20_000, sample_rate * 5, dtype=np.int16)
+
+        def frames_seen(probability: float) -> tuple[np.ndarray, list[int]]:
+            vad, fake = _vad_with_fake(probability, sample_rate)
+            step = sample_rate // 50 + 7  # about 20 ms, never a whole number of frames
+            for i in range(0, audio.size, step):
+                vad.process(audio[i : i + step].tobytes())
+            # A second score must use exactly the same input as the first, including its 64 samples of context.
+            primary = []
+            for call in fake.calls:
+                if call["state"][0, 0, 0] == len(primary):
+                    primary.append(call["input"])
+                else:
+                    np.testing.assert_array_equal(call["input"], primary[-1])
+            return np.stack(primary), self._fresh_frames(fake)
+
+        speech, never = frames_seen(0.9)
+        quiet, renewed = frames_seen(0.1)
+        assert never == []
+        assert renewed == [63, 126]
+        assert np.array_equal(quiet, speech)
 
 
 class TestResampling:
