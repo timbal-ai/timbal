@@ -238,6 +238,72 @@ agent = Agent(
 )
 ```
 
+### Holded
+
+45 tools for the [API v2](https://www.holded.com/developers) of Holded. They import from `timbal.tools`.
+
+- **Documents**: `HoldedListDocuments`, `HoldedGetDocument`, `HoldedGetDocumentPdf`, `HoldedCreateDocument`, `HoldedUpdateDocument`, `HoldedApproveDocument`, `HoldedSendDocument`, `HoldedRecordPayment`, `HoldedConvertDocument`, `HoldedCancelDocument`, `HoldedDeleteDocument` and `HoldedAnswerEstimate`. They take a `document_type`: invoices, sales receipts, credit notes, estimates, proformas, orders, waybills, purchases and their purchase counterparts.
+- **Contacts**: `HoldedListContacts`, `HoldedGetContact`, `HoldedCreateContact` and `HoldedUpdateContact`.
+- **Products and stock**: `HoldedListProducts`, `HoldedGetProduct`, `HoldedCreateProduct`, `HoldedUpdateProduct`, `HoldedGetProductStock`, `HoldedAdjustStock`, `HoldedListWarehouses` and `HoldedListWarehouseStock`.
+- **Treasury and accounting**: `HoldedListPayments`, `HoldedListBankAccounts`, `HoldedListBankMovements`, `HoldedListTaxes`, `HoldedListAccounts`, `HoldedListLedgerEntries`, `HoldedCreateLedgerEntry` and `HoldedListSettings`, which gives the ids of payment methods, numbering series, accounts, users and task statuses.
+- **CRM**: `HoldedListFunnels`, `HoldedListDeals`, `HoldedGetDeal`, `HoldedCreateDeal`, `HoldedUpdateDeal`, `HoldedMoveDeal`, `HoldedSetDealStatus` and `HoldedAddDealNote`.
+- **Projects and team**: `HoldedListProjects`, `HoldedListProjectTasks`, `HoldedCreateProjectTask`, `HoldedUpdateProjectTask` and `HoldedListEmployees`.
+
+```python
+from timbal import Agent
+from timbal.tools import (
+    HoldedApproveDocument,
+    HoldedCreateDocument,
+    HoldedListContacts,
+    HoldedListDocuments,
+    HoldedListTaxes,
+)
+
+agent = Agent(
+    name="billing_agent",
+    model="openai/gpt-6.1-terra",
+    tools=[
+        HoldedListContacts(),
+        HoldedListTaxes(),
+        HoldedListDocuments(),
+        HoldedCreateDocument(document_types=["invoice", "estimate"]),
+        HoldedApproveDocument(document_types=["invoice"], requires_approval=True),
+    ],
+)
+```
+
+Create a key in Holded under **Settings > Developers > Credentials**. `api_key` resolves tool field → `Integration("holded")` → env `HOLDED_API_KEY`. The environment is not read when there is an integration. API v1 is deprecated and not used.
+
+<Warning>
+Approving an invoice, sales receipt, credit note or receipt note issues it, and it cannot be undone. Put `HoldedApproveDocument` and the other write tools behind `requires_approval`, and grant the key only the permissions the agent needs. See [Approval gates](/human-in-the-loop/approval-gates).
+</Warning>
+
+Each permission has a `.read` and a `.write` side. Grant read along with write, since most write tools read first or check the result. An error for a missing permission names it.
+
+| For | Permission |
+|---|---|
+| Invoices, credit notes, receipt notes, converting documents | `sales:invoices` |
+| Sales receipts, estimates, proformas | `sales:receipts`, `sales:estimates`, `sales:proforms` |
+| Sales orders, waybills | `inventory:sales-orders`, `inventory:shipments` |
+| Purchases, purchase receipts and refunds | `accounting:purchases` |
+| Purchase orders and shipments | `inventory:purchase-orders`, `inventory:purchase-shipments` |
+| Contacts | `contacts:contacts` |
+| Products, warehouses | `inventory:products`, `inventory:warehouses` |
+| Taxes, payments, bank accounts | `accounting:taxes`, `accounting:payments`, `accounting:banks` |
+| Chart of accounts, ledger | `accounting:chart-of-accounts`, `accounting:daily-ledger` |
+| `HoldedListSettings` | `sales:invoicing-settings`, `sales:sales-channels`, `accounting:expenses-accounts`, `system:users`, `projects:settings` |
+| CRM | `crm:funnels`, `crm:deals` |
+| Projects, employees | `projects:projects`, `team:employees` |
+
+- **Drafts**: documents are created as drafts. An account set to approve new documents on saving issues them at once, and the answer says so. Issued documents are not edited: correct them with a credit note, which `HoldedConvertDocument` makes from the invoice.
+- **Updates** read the document and send it back whole, because Holded resets what is left out. `also_changed` names what moved without being asked, and `may_be_reset` what Holded does not return, such as the print template. A change made by someone else in between is lost.
+- **Lines** need a price, also for catalog products. Taxes go by key, such as `s_iva_21`, from `HoldedListTaxes`.
+- **Lists** return `items`, `has_more` and `next_cursor`. Amounts are text with a dot.
+- **CRM and Projects** exist in two generations in Holded. On an account still on the previous one, the readers work and their answer says `"module": "previous"`. The write tools need the current one.
+- **Limits**: each plan includes a number of API calls a month, shared by everything connected to the account. An update takes three.
+
+Bank details of contacts, products with variants, attachments, recurring invoices, remittances, bank reconciliation, payroll and time tracking are not covered.
+
 ### SAP
 
 Connect workflows and agents to HANA Cloud, published application APIs, CDS, SAP-managed agents and deterministic GUI scripts. [SAP framework tools](/agents/sap)
