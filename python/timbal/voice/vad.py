@@ -40,9 +40,8 @@ FRAME_SECS = FRAME_SAMPLES / _VAD_SAMPLE_RATE  # 0.032
 # wrapper concatenates them; the recurrent state alone is not enough).
 _CONTEXT_SAMPLES = 64
 
-# On ringing, hum, music or a long silence the recurrent state drifts until a
-# clear voice no longer counts as speech, and only fresh state brings it back.
-# So it is renewed after this many frames in a row without speech (2 s).
+# Long stretches of ringing or hum can make the recurrent model miss the
+# next voice. Try a fresh state alongside the original after 2 s of quiet.
 _RENEW_QUIET_FRAMES = math.ceil(2.0 / FRAME_SECS)
 
 
@@ -84,8 +83,8 @@ class SileroVad:
     residual) — use one per audio stream / session. The underlying ort session
     is cached at module level and shared.
 
-    The recurrent state is renewed by itself after every 2 s without speech, or
-    a long wait would leave the detector deaf. No audio is lost to it.
+    After a long pause, a fresh state can add evidence for speech. It never
+    replaces the continuous state or lowers the probability for a frame.
     """
 
     renewal_speech_threshold = 0.5
@@ -96,13 +95,7 @@ class SileroVad:
         self._session: ort.InferenceSession | None = None
         self._sample_rate = _VAD_SAMPLE_RATE
         self._sr_input = np.array(_VAD_SAMPLE_RATE, dtype=np.int64)
-        self._state = np.zeros((2, 1, 128), dtype=np.float32)
-        self._context = np.zeros(_CONTEXT_SAMPLES, dtype=np.float32)
-        self._quiet_frames = 0  # in a row, since the last speech or renewal
-        self._buf = np.zeros(0, dtype=np.float32)
-        # Drift-free resampling counters (native samples in, 16k samples out).
-        self._in_total = 0
-        self._out_total = 0
+        self._reset_stream()
 
     async def start(self, *, sample_rate: int) -> None:
         """Resolve the checkpoint (downloading off the event loop) and reset state."""
@@ -122,16 +115,18 @@ class SileroVad:
 
     def reset(self) -> None:
         """Clear recurrent state, context, and buffered samples."""
-        self._renew_state()
-        self._buf = np.zeros(0, dtype=np.float32)
-        self._in_total = 0
-        self._out_total = 0
+        self._reset_stream()
 
-    def _renew_state(self) -> None:
-        """Forget what was heard. Samples waiting for a full frame stay."""
+    def _reset_stream(self) -> None:
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._context = np.zeros(_CONTEXT_SAMPLES, dtype=np.float32)
+        self._recovery_state: np.ndarray | None = None
+        self._primary_heard_speech = False
         self._quiet_frames = 0
+        self._buf = np.zeros(0, dtype=np.float32)
+        # Drift-free resampling counters (native samples in, 16k samples out).
+        self._in_total = 0
+        self._out_total = 0
 
     def process(self, pcm: bytes) -> list[float]:
         """Consume a PCM16LE mono chunk; return ``P(speech)`` per complete 32ms frame.
@@ -172,8 +167,28 @@ class SileroVad:
             )
             self._context = frame[-_CONTEXT_SAMPLES:]
             p = float(out[0, 0])
+
+            # The continuous pass owns the context and advances on every frame.
+            # Only the extra state is ever renewed.
+            if self._quiet_frames == _RENEW_QUIET_FRAMES:
+                self._recovery_state = np.zeros_like(self._state)
+                self._primary_heard_speech = False
+                self._quiet_frames = 0
+
+            # Prime once per quiet interval. Skip repeated all-zero inputs on
+            # this pass, but always check the first frame after speech.
+            if self._recovery_state is not None and (self._quiet_frames == 0 or model_input.any()):
+                fresh, self._recovery_state = self._session.run(
+                    None, {"input": model_input, "state": self._recovery_state, "sr": self._sr_input}
+                )
+                if p >= self.renewal_speech_threshold:
+                    self._primary_heard_speech = True
+                p = max(p, float(fresh[0, 0]))
+                # Finish the word before retiring recovery. If only the fresh
+                # state heard it, keep listening for the caller's next words.
+                if self._primary_heard_speech and p < self.renewal_speech_threshold:
+                    self._recovery_state = None
+
             probs.append(p)
             self._quiet_frames = 0 if p >= self.renewal_speech_threshold else self._quiet_frames + 1
-            if self._quiet_frames >= _RENEW_QUIET_FRAMES:
-                self._renew_state()
         return probs
