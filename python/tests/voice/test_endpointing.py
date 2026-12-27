@@ -10,7 +10,6 @@ normal committed-transcript turn flow.
 from __future__ import annotations
 
 import asyncio
-import math
 from collections.abc import AsyncIterator
 
 import pytest
@@ -40,38 +39,15 @@ class FakeVad:
 
     def __init__(self) -> None:
         self.started_with: int | None = None
-        self.resets = 0
 
     async def start(self, *, sample_rate: int) -> None:
         self.started_with = sample_rate
 
     def reset(self) -> None:
-        self.resets += 1
+        pass
 
     def process(self, chunk: bytes) -> list[float]:
         return [1.0 if b == ord("S") else 0.0 for b in chunk]
-
-
-class DeafeningVad(FakeVad):
-    """Silero's drift: after ``DEAF_AFTER`` frames without speech it hears nobody until it is reset."""
-
-    DEAF_AFTER = 40  # 1.28 s
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.quiet = 0
-
-    def reset(self) -> None:
-        super().reset()
-        self.quiet = 0
-
-    def process(self, chunk: bytes) -> list[float]:
-        probs = []
-        for b in chunk:
-            heard = b == ord("S") and self.quiet < self.DEAF_AFTER
-            self.quiet = 0 if heard else self.quiet + 1
-            probs.append(1.0 if heard else 0.0)
-        return probs
 
 
 class _FixedEou(AudioEouModel):
@@ -357,38 +333,6 @@ class TestVadEndpointer:
         ep.push(b"\x00\x00")
         await _settle()
         assert rec.commit_calls == 1
-
-    async def test_deaf_vad_hears_again_after_a_long_quiet(self):
-        # Ringing, hum or silence before the caller speaks. Deaf, the detector
-        # gives no end of speech, and the session takes the words for invented.
-        vad, rec = DeafeningVad(), _Recorder(p=0.95)
-        ep = await _started(_endpointer(vad), rec)
-        for _ in range(1000):  # 32 s
-            ep.push(b".")
-        # Wherever in the cycle the caller starts, they are heard within it.
-        for _ in range(64):
-            ep.push(b"S")
-        assert ep.speech_secs_in_window(2.0) >= 0.25
-        ep.push(b"..")
-        await _settle()
-        assert rec.commit_calls == 1
-
-    async def test_vad_is_renewed_only_in_quiet(self):
-        vad = FakeVad()
-        ep = await _started(_endpointer(vad), _Recorder(gate=False))
-        renewal = math.ceil(ep.RENEW_VAD_QUIET_SECS / 0.032)  # frames
-        for _ in range(200):  # 25 s of speech with pauses
-            ep.push(b"SS..")
-        assert vad.resets == 0
-        for _ in range(renewal - 2):
-            ep.push(b".")
-        assert vad.resets == 0
-        for _ in range(2 * renewal + 1):  # and again while it lasts: it may be deaf already
-            ep.push(b".")
-        assert vad.resets == 3
-        ep.push(b"." * renewal + b"S")  # a long chunk that ends in speech
-        ep.push(b"S")
-        assert vad.resets == 3
 
     async def test_close_stops_everything(self):
         rec = _Recorder(p=0.1)

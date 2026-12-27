@@ -9,6 +9,7 @@ pytest.importorskip("onnxruntime", reason="timbal[voice] extra not installed")
 
 from timbal.voice.vad import (  # noqa: E402
     _CONTEXT_SAMPLES,
+    _RENEW_QUIET_FRAMES,
     _VAD_SAMPLE_RATE,
     FRAME_SAMPLES,
     SileroVad,
@@ -111,6 +112,55 @@ class TestContextAndState:
         vad.process(_pcm(FRAME_SAMPLES))
         assert not fake.calls[-1]["input"][0][:_CONTEXT_SAMPLES].any()
         assert not fake.calls[-1]["state"].any()
+
+
+class TestRenewal:
+    """Silero drifts deaf in a long wait: its state starts afresh after 2 s without speech."""
+
+    @staticmethod
+    def _fresh_frames(fake: _FakeVadOrtSession) -> list[int]:
+        """The frames that ran on cleared state and context."""
+        return [
+            i
+            for i, call in enumerate(fake.calls)
+            if not call["state"].any() and not call["input"][0][:_CONTEXT_SAMPLES].any()
+        ]
+
+    @pytest.mark.parametrize("frames_per_chunk", [1, 2, 4, 200])
+    def test_state_is_renewed_after_two_quiet_seconds_and_again(self, frames_per_chunk: int):
+        # Between two frames, wherever the chunk ends: the next one may be the first of the reply.
+        vad, fake = _vad_with_fake(0.1)
+        for _ in range(200 // frames_per_chunk):  # 6.4 s
+            vad.process(_pcm(FRAME_SAMPLES * frames_per_chunk))
+        assert self._fresh_frames(fake) == [0, 63, 126, 189]
+
+    def test_state_is_never_renewed_in_speech_or_a_short_pause(self):
+        vad, fake = _vad_with_fake()
+        for _ in range(5):
+            fake.probability = 0.5
+            vad.process(_pcm(FRAME_SAMPLES * 100))
+            fake.probability = 0.49
+            vad.process(_pcm(FRAME_SAMPLES * (_RENEW_QUIET_FRAMES - 1)))
+        assert self._fresh_frames(fake) == [0]
+        vad.process(_pcm(FRAME_SAMPLES * 2))
+        assert self._fresh_frames(fake) == [0, len(fake.calls) - 1]
+
+    @pytest.mark.parametrize("sample_rate", [16_000, 8_000, 44_100, 48_000])
+    def test_renewal_loses_no_audio(self, sample_rate: int):
+        audio = np.random.default_rng(0).integers(-20_000, 20_000, sample_rate * 5, dtype=np.int16)
+
+        def frames_seen(probability: float) -> tuple[np.ndarray, list[int]]:
+            vad, fake = _vad_with_fake(probability, sample_rate)
+            step = sample_rate // 50 + 7  # about 20 ms, never a whole number of frames
+            for i in range(0, audio.size, step):
+                vad.process(audio[i : i + step].tobytes())
+            return np.stack([c["input"][0][_CONTEXT_SAMPLES:] for c in fake.calls]), self._fresh_frames(fake)
+
+        speech, never = frames_seen(0.9)
+        quiet, renewed = frames_seen(0.1)
+        assert never == [0]
+        assert renewed == [0, 63, 126]
+        assert np.array_equal(quiet, speech)
 
 
 class TestResampling:

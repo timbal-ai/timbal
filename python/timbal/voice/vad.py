@@ -39,6 +39,12 @@ FRAME_SECS = FRAME_SAMPLES / _VAD_SAMPLE_RATE  # 0.032
 # wrapper concatenates them; the recurrent state alone is not enough).
 _CONTEXT_SAMPLES = 64
 
+# On ringing, hum, music or a long silence the recurrent state drifts until a
+# clear voice no longer counts as speech, and only fresh state brings it back.
+# So it is renewed after this many frames in a row without speech (2 s).
+_SPEECH_THRESHOLD = 0.5
+_RENEW_QUIET_FRAMES = 63
+
 
 @lru_cache(maxsize=4)
 def _load_ort_session(path: str) -> ort.InferenceSession:
@@ -77,6 +83,9 @@ class SileroVad:
     Instances hold per-stream mutable state (recurrent state, context, sample
     residual) — use one per audio stream / session. The underlying ort session
     is cached at module level and shared.
+
+    The recurrent state is renewed by itself after every 2 s without speech, or
+    a long wait would leave the detector deaf. No audio is lost to it.
     """
 
     def __init__(self, model_path: str | None = None) -> None:
@@ -86,6 +95,7 @@ class SileroVad:
         self._sr_input = np.array(_VAD_SAMPLE_RATE, dtype=np.int64)
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._context = np.zeros(_CONTEXT_SAMPLES, dtype=np.float32)
+        self._quiet_frames = 0  # in a row, since the last speech or renewal
         self._buf = np.zeros(0, dtype=np.float32)
         # Drift-free resampling counters (native samples in, 16k samples out).
         self._in_total = 0
@@ -109,11 +119,16 @@ class SileroVad:
 
     def reset(self) -> None:
         """Clear recurrent state, context, and buffered samples."""
-        self._state = np.zeros((2, 1, 128), dtype=np.float32)
-        self._context = np.zeros(_CONTEXT_SAMPLES, dtype=np.float32)
+        self._renew_state()
         self._buf = np.zeros(0, dtype=np.float32)
         self._in_total = 0
         self._out_total = 0
+
+    def _renew_state(self) -> None:
+        """Forget what was heard. Samples waiting for a full frame stay."""
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros(_CONTEXT_SAMPLES, dtype=np.float32)
+        self._quiet_frames = 0
 
     def process(self, pcm: bytes) -> list[float]:
         """Consume a PCM16LE mono chunk; return ``P(speech)`` per complete 32ms frame.
@@ -153,5 +168,9 @@ class SileroVad:
                 {"input": model_input, "state": self._state, "sr": self._sr_input},
             )
             self._context = frame[-_CONTEXT_SAMPLES:]
-            probs.append(float(out[0, 0]))
+            p = float(out[0, 0])
+            probs.append(p)
+            self._quiet_frames = 0 if p >= _SPEECH_THRESHOLD else self._quiet_frames + 1
+            if self._quiet_frames >= _RENEW_QUIET_FRAMES:
+                self._renew_state()
         return probs
