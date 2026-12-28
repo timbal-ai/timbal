@@ -499,7 +499,7 @@ class ChatSession:
 
         ``options``: what the turn that takes this message runs with, a small JSON object of
         :data:`~timbal.state.background.MESSAGE_OPTIONS` — ``{"model": "openai/gpt-5.5"}`` runs it with
-        ``model=`` (``max_tokens``, ``temperature`` likewise), over the agent's and this session's own
+        ``model=`` (``max_tokens``, ``temperature``, ``reasoning_effort`` likewise), over the agent's and this session's own
         arguments. Stored with the message, so a durable session restored elsewhere runs it the same
         way. Per message, not kept: a turn runs with the options of the latest of its messages that has any, and
         a turn none of whose messages has any (a later message, a wake, an event) runs with the agent's own. A

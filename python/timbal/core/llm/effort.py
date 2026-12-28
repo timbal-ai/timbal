@@ -27,10 +27,12 @@ from ..models import _catalog_entry
 #: Effort spellings, lowest to highest. Providers accept different subsets.
 EFFORT_ORDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
-EffortAPI = Literal["chat_completions", "responses"]
+EffortAPI = Literal["chat_completions", "responses", "messages"]
 EFFORT_FIELDS: dict[EffortAPI, str] = {
     "chat_completions": "reasoning_efforts",
     "responses": "responses_reasoning_efforts",
+    # Claude has one API of its own: its models' list is the first one.
+    "messages": "reasoning_efforts",
 }
 
 #: A reroute chain longer than this is a catalog loop, not a reroute.
@@ -132,17 +134,34 @@ def normalize_responses_params(provider_params: dict[str, Any]) -> dict[str, Any
     return params
 
 
+#: The objects that hold an ``effort``: Responses' own, and Messages'.
+_NESTED_IN = ("reasoning", "output_config")
+
+
 def requested_effort(provider_params: dict[str, Any]) -> str | None:
-    """The effort ``provider_params`` ask for, in either spelling."""
-    effort = provider_params.get("reasoning_effort")
-    if isinstance(effort, str) and effort.strip():
-        return effort
-    reasoning = provider_params.get("reasoning")
-    if isinstance(reasoning, dict):
-        effort = reasoning.get("effort")
+    """The effort ``provider_params`` ask for, in whichever API's spelling."""
+    nested = (provider_params.get(name) for name in _NESTED_IN)
+    for effort in (
+        provider_params.get("reasoning_effort"),
+        *(options.get("effort") for options in nested if isinstance(options, dict)),
+    ):
         if isinstance(effort, str) and effort.strip():
             return effort
     return None
+
+
+def set_effort(provider_params: dict[str, Any], effort: str, *, api: EffortAPI) -> dict[str, Any]:
+    """``provider_params`` asking for ``effort`` in ``api``'s spelling, whatever they asked for before.
+
+    What a run or a message asks for (``reasoning_effort=``) is one level for any model. The rest of the
+    provider's own options stay, except what Chat Completions has no place for (the ``reasoning`` object).
+    """
+    params = {key: value for key, value in provider_params.items() if key != "reasoning_effort"}
+    if api == "chat_completions":
+        params.pop("reasoning", None)
+        return {**params, "reasoning_effort": effort}
+    name = "output_config" if api == "messages" else "reasoning"
+    return {**params, name: {**(params.get(name) or {}), "effort": effort}}
 
 
 def _with_effort(provider_params: dict[str, Any], effort: str | None) -> dict[str, Any]:
@@ -153,18 +172,17 @@ def _with_effort(provider_params: dict[str, Any], effort: str | None) -> dict[st
             params.pop("reasoning_effort")
         else:
             params["reasoning_effort"] = effort
-    nested = params.get("reasoning")
-    if not isinstance(nested, dict) or "effort" not in nested:
-        return params
-    reasoning = dict(nested)
-    if effort is None:
-        reasoning.pop("effort", None)
-    else:
-        reasoning["effort"] = effort
-    if reasoning:
-        params["reasoning"] = reasoning
-    else:
-        params.pop("reasoning", None)
+    for name in _NESTED_IN:
+        nested = params.get(name)
+        if not isinstance(nested, dict) or "effort" not in nested:
+            continue
+        options = {key: value for key, value in nested.items() if key != "effort"}
+        if effort is not None:
+            options["effort"] = effort
+        if options:
+            params[name] = options
+        else:
+            params.pop(name)
     return params
 
 
@@ -174,7 +192,11 @@ def map_reasoning_effort(
     """``provider_params`` with the effort the serving model takes, and what changed."""
     if api == "responses":
         provider_params = normalize_responses_params(provider_params)
-    elif isinstance(provider_params.get("reasoning"), dict) and requested_effort(provider_params) is not None:
+    elif (
+        api == "chat_completions"
+        and isinstance(provider_params.get("reasoning"), dict)
+        and requested_effort(provider_params) is not None
+    ):
         # Validate matching aliases before translating a retained Responses object.
         # Chat Completions accepts only the effort; e.g. summary is Responses-only.
         provider_params = normalize_responses_params(provider_params)

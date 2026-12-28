@@ -189,7 +189,7 @@ def _check_effort_fields(m: dict) -> list[str]:
 
     errors: list[str] = []
     mid = m["id"]
-    for field in EFFORT_FIELDS.values():
+    for field in dict.fromkeys(EFFORT_FIELDS.values()):
         efforts = m.get(field)
         if efforts is None:
             continue

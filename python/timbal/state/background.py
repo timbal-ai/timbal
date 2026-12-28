@@ -739,9 +739,10 @@ the running turn. ``"followup"``: a turn of its own after it. ``"collect"``: one
 turn for every collected message, once they stop arriving (the channel's quiet window)."""
 USER_MESSAGE_MODES: tuple[str, ...] = ("steer", "followup", "collect")
 
-MESSAGE_OPTIONS: tuple[str, ...] = ("model", "max_tokens", "temperature")
+MESSAGE_OPTIONS: tuple[str, ...] = ("model", "max_tokens", "temperature", "reasoning_effort")
 """What a user message may ask of the turn that takes it (``ChatSession.send(options=)``, ``post_event``): the
-agent run's ``model=`` (a ``"provider/model"`` string), ``max_tokens=`` and ``temperature=``. Nothing else: a
+agent run's ``model=`` (a ``"provider/model"`` string), ``max_tokens=``, ``temperature=`` and ``reasoning_effort=``
+(a level, sent as the nearest one the turn's model takes). Nothing else: a
 message must not reach the rest of a turn's arguments (its system prompt, a credential), nor the provider request
 itself (``model_params`` is merged into it as it is, ``system`` and ``model`` included). The agent's own
 ``model_params`` are scoped to that model's provider."""
@@ -779,6 +780,9 @@ def check_message_options(options: Any) -> dict[str, Any] | None:
         or not 0 <= temperature <= sys.float_info.max
     ):
         raise ValueError(f"options['temperature'] must be a finite number, 0 or more, got {temperature!r:.80}")
+    effort = kept.get("reasoning_effort")
+    if effort is not None and (not isinstance(effort, str) or not effort or any(char.isspace() for char in effort)):
+        raise ValueError(f"options['reasoning_effort'] must be a level such as 'high', got {effort!r:.80}")
     try:
         # As JSON gives it back, and only if it carries it (a lone surrogate in a model name): the message is
         # stored that way.

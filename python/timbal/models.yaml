@@ -56,6 +56,7 @@ models:
     fast: 2.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh, max]
 - id: anthropic/claude-fable-5-1
   provider: anthropic
   display_name: Claude Fable 5.1
@@ -71,6 +72,7 @@ models:
   cache_write_1h_price: 20.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh, max]
 - id: anthropic/claude-fable-5
   provider: anthropic
   display_name: Claude Fable 5
@@ -85,6 +87,7 @@ models:
   cache_write_1h_price: 20.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh, max]
 - id: anthropic/claude-opus-5-6
   provider: anthropic
   display_name: Claude Opus 5.6
@@ -100,6 +103,7 @@ models:
   cache_write_1h_price: 8.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh, max]
 - id: anthropic/claude-opus-5-5
   provider: anthropic
   display_name: Claude Opus 5.5
@@ -117,6 +121,7 @@ models:
     fast: 2.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh, max]
 - id: anthropic/claude-opus-5
   provider: anthropic
   display_name: Claude Opus 5
@@ -133,6 +138,7 @@ models:
     fast: 2.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh, max]
 - id: anthropic/claude-opus-4-8
   provider: anthropic
   display_name: Claude Opus 4.8
@@ -148,6 +154,7 @@ models:
     fast: 2.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh, max]
 - id: anthropic/claude-sonnet-5-6
   provider: anthropic
   display_name: Claude Sonnet 5.6
@@ -163,6 +170,7 @@ models:
   cache_write_1h_price: 4.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh, max]
 - id: anthropic/claude-sonnet-5-5
   provider: anthropic
   display_name: Claude Sonnet 5.5
@@ -180,6 +188,7 @@ models:
   cache_write_1h_price: 4.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh, max]
 - id: anthropic/claude-sonnet-5
   provider: anthropic
   display_name: Claude Sonnet 5
@@ -194,6 +203,7 @@ models:
   cache_write_1h_price: 4.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh, max]
 - id: anthropic/claude-opus-4-7
   provider: anthropic
   display_name: Claude Opus 4.7
@@ -205,6 +215,7 @@ models:
   cache_write_1h_price: 10.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh, max]
 - id: anthropic/claude-opus-4-6
   provider: anthropic
   display_name: Claude Opus 4.6
@@ -216,6 +227,7 @@ models:
   cache_write_1h_price: 10.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, max]
 - id: anthropic/claude-opus-4-5
   provider: anthropic
   display_name: Claude Opus 4.5
@@ -228,6 +240,7 @@ models:
   cache_write_1h_price: 10.0
   context_window: 200000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high]
 - id: anthropic/claude-sonnet-4-6
   provider: anthropic
   display_name: Claude Sonnet 4.6
@@ -240,6 +253,7 @@ models:
   cache_write_1h_price: 6.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, max]
 - id: anthropic/claude-sonnet-4-5
   provider: anthropic
   display_name: Claude Sonnet 4.5
@@ -276,6 +290,7 @@ models:
     cache_write_1h_price: 1.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh, max]
 - id: anthropic/claude-haiku-4-5
   provider: anthropic
   display_name: Claude Haiku 4.5
@@ -289,6 +304,7 @@ models:
   cache_write_1h_price: 2.0
   context_window: 200000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: []
 - id: openai/gpt-6.3-astra
   provider: openai
   display_name: GPT-6.3 Astra
@@ -532,6 +548,7 @@ models:
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
   reasoning_efforts: [none, low, medium, high, xhigh]
+  responses_reasoning_efforts: [none, low, medium, high, xhigh]
 - id: openai/gpt-5.5-pro
   provider: openai
   display_name: GPT-5.5 Pro
@@ -546,6 +563,7 @@ models:
     output_price: 270.0
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  responses_reasoning_efforts: [medium, high, xhigh]
 - id: openai/gpt-5.6-sol
   provider: openai
   display_name: GPT-5.6 Sol
@@ -566,6 +584,7 @@ models:
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
   reasoning_efforts: [none, low, medium, high, xhigh]
+  responses_reasoning_efforts: [none, low, medium, high, xhigh, max]
 - id: openai/gpt-5.6-terra
   provider: openai
   display_name: GPT-5.6 Terra
@@ -584,6 +603,7 @@ models:
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
   reasoning_efforts: [none, low, medium, high, xhigh]
+  responses_reasoning_efforts: [none, low, medium, high, xhigh, max]
 - id: openai/gpt-5.6-luna
   provider: openai
   display_name: GPT-5.6 Luna
@@ -603,6 +623,7 @@ models:
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
   reasoning_efforts: [none, low, medium, high, xhigh]
+  responses_reasoning_efforts: [none, low, medium, high, xhigh, max]
 - id: openai/gpt-5.4
   provider: openai
   display_name: GPT-5.4
@@ -619,6 +640,7 @@ models:
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
   reasoning_efforts: [none, low, medium, high, xhigh]
+  responses_reasoning_efforts: [none, low, medium, high, xhigh]
 - id: openai/gpt-5.4-pro
   provider: openai
   display_name: GPT-5.4 Pro
@@ -632,6 +654,7 @@ models:
     output_price: 270.0
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  responses_reasoning_efforts: [medium, high, xhigh]
 - id: openai/gpt-5.4-mini
   provider: openai
   display_name: GPT-5.4 Mini
@@ -642,6 +665,7 @@ models:
   context_window: 400000
   capabilities: [vision, tools, reasoning]
   reasoning_efforts: [none, low, medium, high, xhigh]
+  responses_reasoning_efforts: [none, low, medium, high, xhigh]
 - id: openai/gpt-5.4-nano
   provider: openai
   display_name: GPT-5.4 Nano
@@ -653,6 +677,7 @@ models:
   context_window: 400000
   capabilities: [vision, tools, reasoning]
   reasoning_efforts: [none, low, medium, high, xhigh]
+  responses_reasoning_efforts: [none, low, medium, high, xhigh]
 - id: openai/gpt-5.2
   provider: openai
   display_name: GPT-5.2
@@ -663,6 +688,7 @@ models:
   context_window: 400000
   capabilities: [vision, tools, reasoning]
   reasoning_efforts: [none, low, medium, high, xhigh]
+  responses_reasoning_efforts: [none, low, medium, high, xhigh]
 - id: openai/gpt-5.2-pro
   provider: openai
   display_name: GPT-5.2 Pro
@@ -671,6 +697,7 @@ models:
   output_price: 168.0
   context_window: 400000
   capabilities: [vision, tools, reasoning]
+  responses_reasoning_efforts: [medium, high, xhigh]
 - id: openai/gpt-5.1
   provider: openai
   display_name: GPT-5.1
@@ -1380,6 +1407,7 @@ models:
   context_window: 500000
   capabilities: [vision, tools, reasoning]
   reasoning_efforts: [minimal, low, medium, high, xhigh, max]
+  responses_reasoning_efforts: [minimal, low, medium, high, xhigh, max]
 - id: xai/grok-4.5
   provider: xai
   display_name: Grok 4.5
@@ -1397,6 +1425,7 @@ models:
   context_window: 500000
   capabilities: [vision, tools, reasoning]
   reasoning_efforts: [minimal, low, medium, high, xhigh, max]
+  responses_reasoning_efforts: [minimal, low, medium, high, xhigh, max]
 - id: xai/grok-4.3
   provider: xai
   display_name: Grok 4.3
@@ -1415,6 +1444,7 @@ models:
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
   reasoning_efforts: [none, minimal, low, medium, high, xhigh, max]
+  responses_reasoning_efforts: [none, minimal, low, medium, high, xhigh, max]
 - id: groq/qwen/qwen3.8-27b
   provider: groq
   display_name: Qwen3.8 27B (Groq)

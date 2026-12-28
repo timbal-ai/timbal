@@ -1,6 +1,6 @@
 """Per-message run options (``ChatSession.send(options=)``): stored with the message, applied to the turn that takes it.
 
-A message may choose what its turn runs with (``{"model": "provider/model"}``, ``max_tokens``, ``temperature``). The choice is the message's: queued, stored by a durable session, restored with it, and the turn
+A message may choose what its turn runs with (``{"model": "provider/model"}``, ``max_tokens``, ``temperature``, ``reasoning_effort``). The choice is the message's: queued, stored by a durable session, restored with it, and the turn
 that takes the message runs with it. Not kept for later turns, and never applied to a turn already running.
 """
 
@@ -219,7 +219,12 @@ class TestCheckMessageOptions:
         assert kept == {"model": "openai/gpt-5.5"}
 
     def test_every_option(self):
-        options = {"model": "anthropic/claude-haiku-4-5", "max_tokens": 32_000, "temperature": 0}
+        options = {
+            "model": "anthropic/claude-haiku-4-5",
+            "max_tokens": 32_000,
+            "temperature": 0,
+            "reasoning_effort": "high",
+        }
         assert check_message_options(options) == options
         assert set(options) == set(MESSAGE_OPTIONS)
 
@@ -243,6 +248,10 @@ class TestCheckMessageOptions:
             {"temperature": math.inf},
             {"temperature": True},
             {"temperature": "0.5"},
+            {"reasoning_effort": ""},
+            {"reasoning_effort": "very high"},
+            {"reasoning_effort": 3},
+            {"reasoning_effort": {"effort": "high"}},
             # Not the rest of a turn's arguments: a client's message must not reach those.
             {"system_prompt": "You are..."},
             {"api_key": "sk-..."},
@@ -413,7 +422,7 @@ class TestTurnsRunWithTheirMessagesOptions:
             assert first.input["max_tokens"] == 100  # what the message did not choose stays the session's
 
     async def test_every_option_reaches_the_model_call(self):
-        options = {"model": "test/fast", "max_tokens": 77, "temperature": 0.3}
+        options = {"model": "test/fast", "max_tokens": 77, "temperature": 0.3, "reasoning_effort": "low"}
         async with ChatSession(make_agent(model_params={"thinking": "on"})) as session:
             session.send("hi", options=options)
             await records(session, "turn_finished", 1)
@@ -421,6 +430,7 @@ class TestTurnsRunWithTheirMessagesOptions:
                 event for event in session.log.peek()[0] if isinstance(event, OutputEvent) and event.path == "agent.llm"
             )
             assert llm.input["max_tokens"] == 77 and llm.input["temperature"] == 0.3
+            assert llm.input["reasoning_effort"] == "low"
             assert llm.input["provider_params"] == {"thinking": "on"}  # the agent's own, whatever the model
 
     async def test_provider_settings_only_reach_their_own_provider(self):
@@ -433,11 +443,12 @@ class TestTurnsRunWithTheirMessagesOptions:
             tracing_provider=InMemoryTracingProvider,
         )
         async with ChatSession(agent) as session:
-            session.send("hi", options=FAST)
+            session.send("hi", options={**FAST, "reasoning_effort": "high"})
             await records(session, "turn_finished", 1)
             assert answers(session) == ["fast: hi"]
             llm = next(e for e in session.log.peek()[0] if isinstance(e, OutputEvent) and e.path == "agent.llm")
             assert all(llm.input.get(key) is None for key in ("api_key", "base_url", "provider_params"))
+            assert llm.input["reasoning_effort"] == "high"  # the message's, for whichever provider runs it
 
     async def test_session_provider_settings_do_not_override_the_chosen_providers_defaults(self):
         agent = make_agent(model_params={"service_tier": "default"}, base_url="https://agent.invalid")

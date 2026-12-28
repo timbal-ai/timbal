@@ -14,7 +14,15 @@ from ..attachment_limit import bound_unfittable_attachments, load_attachments
 from ..runnable import Runnable
 from .chat_completions import prepare_chat_completions_request
 from .clients import _resolve_client
-from .effort import EffortAPI, EffortChange, map_reasoning_effort, requested_effort, served_model, without_effort
+from .effort import (
+    EffortAPI,
+    EffortChange,
+    map_reasoning_effort,
+    requested_effort,
+    served_model,
+    set_effort,
+    without_effort,
+)
 from .messages import prepare_messages_request
 from .prompt_cache import PROMPT_CACHE_KEY_HEADER, SystemPrompt, session_prompt_cache_key
 from .registry import _PROVIDERS, TIMBAL_OPENAI_API
@@ -70,6 +78,7 @@ async def _llm_router(
     provider_params: dict[str, Any] | None = None,
     stream_idle_timeout: float | None = None,
     deferred_tools: list[str] | None = None,
+    reasoning_effort: str | None = None,
 ) -> Message:  # type: ignore[misc]  # Declared as Message for framework schema generation; runtime is an async generator of provider-specific chunks.
     """
     Internal LLM router function.
@@ -96,6 +105,7 @@ async def _llm_router(
             provider_params=provider_params,
             stream_idle_timeout=stream_idle_timeout,
             deferred_tools=deferred_tools,
+            reasoning_effort=reasoning_effort,
         ):
             yield chunk  # type: ignore[return-type]
         return
@@ -118,23 +128,27 @@ async def _llm_router(
 
     set_billing_id(model)
     provider, model_name = model.split("/", 1)
-    api: EffortAPI = (
-        "responses" if provider in ("openai", "xai") and TIMBAL_OPENAI_API == "responses" else "chat_completions"
-    )
+    api: EffortAPI = "chat_completions"
+    if provider == "anthropic":
+        api = "messages"
+    elif provider in ("openai", "xai") and TIMBAL_OPENAI_API == "responses":
+        api = "responses"
     # Fallbacks re-enter here. Keep the actual request API even if a proxy relabels the serving model.
-    _set_model_metadata(provider, model_name, "messages" if provider == "anthropic" else api)
+    _set_model_metadata(provider, model_name, api)
 
     config = _PROVIDERS.get(provider)
     if config is None:
         raise ValueError(f"Unsupported provider: {provider}")
 
     # model_params outlive the model they were written for (a Studio publish, a
-    # per-call override, a provider reroute): send the effort this model takes.
+    # per-call override, a provider reroute), and a run may ask for an effort whatever
+    # its model is: send the one this model takes.
+    if reasoning_effort is not None:
+        provider_params = set_effort(provider_params, reasoning_effort, api=api)
     asked = requested_effort(provider_params)
-    if provider != "anthropic":
-        provider_params, effort_change = map_reasoning_effort(model, provider_params, api=api)
-        if effort_change is not None:
-            _note_effort_change(model, effort_change)
+    provider_params, effort_change = map_reasoning_effort(model, provider_params, api=api)
+    if effort_change is not None:
+        _note_effort_change(model, effort_change)
 
     # Anthropic requires max_tokens
     if provider == "anthropic" and not max_tokens:
@@ -206,8 +220,8 @@ async def _llm_router(
 
     # Safety net for what the catalog can't know (an unannounced reroute, a
     # model it doesn't list): a provider that refuses a request naming an
-    # effort gets it once more without one. Messages takes no effort alias.
-    fallback = without_effort(provider_params) if provider != "anthropic" else None
+    # effort gets it once more without one.
+    fallback = without_effort(provider_params)
     emitted = False
     try:
         async for res_chunk in stream(provider_params):
