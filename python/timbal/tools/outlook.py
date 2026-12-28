@@ -42,13 +42,13 @@ def _delivery_time(send_at: str | None) -> datetime | None:
         raise ValueError(f'send_at needs its UTC offset, as in "2027-03-01T08:00:00+01:00". Got {send_at!r}.')
     at = at.astimezone(UTC)
     _require_future(at)
+    # Round up once so the final check and Graph use the same deadline.
+    if at.microsecond:
+        at = at.replace(microsecond=0) + timedelta(seconds=1)
     return at
 
 
 def _graph_time(at: datetime) -> str:
-    # Graph receives whole seconds. Never round a requested delivery time down.
-    if at.microsecond:
-        at = at.replace(microsecond=0) + timedelta(seconds=1)
     return at.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 

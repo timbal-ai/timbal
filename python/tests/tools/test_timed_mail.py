@@ -149,6 +149,32 @@ class TestOutlookSendAt:
         assert result.output["send_at"] == expected
         assert network.requests[0][2]["message"]["singleValueExtendedProperties"][0]["value"] == expected
 
+    @pytest.mark.parametrize(
+        ("tool_class", "arguments", "submit_path"),
+        [
+            (OutlookSend, MAIL, "/sendMail"),
+            (OutlookForward, {"message_id": "m1", "to": MAIL["to"]}, "/messages/draft1/send"),
+        ],
+    )
+    async def test_recheck_uses_rounded_graph_time(self, network, monkeypatch, tool_class, arguments, submit_path):
+        clock = MagicMock(wraps=datetime)
+        clock.now.side_effect = [LATER, LATER + timedelta(milliseconds=500)]
+        monkeypatch.setattr(outlook, "datetime", clock)
+        requested = LATER + timedelta(milliseconds=250)
+        result = await _call(tool_class, **arguments, send_at=requested.isoformat())
+        expected = (LATER + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert result.output == {"scheduled": True, "send_at": expected}
+        assert network.requests[-1][:2] == ("POST", submit_path)
+
+    async def test_rounding_does_not_revive_a_past_time(self, network, monkeypatch):
+        clock = MagicMock(wraps=datetime)
+        clock.now.return_value = LATER + timedelta(milliseconds=500)
+        monkeypatch.setattr(outlook, "datetime", clock)
+        requested = LATER + timedelta(milliseconds=250)
+        result = await _call(OutlookSend, **MAIL, send_at=requested.isoformat())
+        assert "in the past" in result.error["message"]
+        assert network.requests == []
+
     async def test_time_expires_during_attachment_download(self, network, monkeypatch):
         clock = MagicMock(wraps=datetime)
         clock.now.return_value = LATER - timedelta(seconds=1)
