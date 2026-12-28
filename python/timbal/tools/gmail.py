@@ -16,6 +16,13 @@ from ..utils import resolve_default
 _BASE_URL = "https://gmail.googleapis.com/gmail/v1/users/me"
 
 
+async def _resolve_token(integration: Integration | str | None) -> str:
+    if not isinstance(integration, Integration):
+        raise ValueError("Gmail integration not configured.")
+    credentials = await integration.resolve()
+    return credentials["token"]
+
+
 def _encode_header(value: str) -> str:
     """RFC 2047-encode a header value if it contains non-ASCII characters."""
     try:
@@ -224,10 +231,7 @@ class GmailSend(Tool):
             ),
         ) -> Any:
             extra_lines = _extra_header_lines(resolve_default("headers", headers))
-            if not isinstance(self.integration, Integration):
-                raise ValueError("Gmail integration not configured.")
-            credentials = await self.integration.resolve()
-            api_key = credentials["token"]
+            api_key = await _resolve_token(self.integration)
             import httpx
 
             if isinstance(to, list):
@@ -356,10 +360,7 @@ class GmailCreateDraft(Tool):
             email_signature: str | None = Field(None, description="Email signature to append"),
             thread_id: str | None = Field(None, description="Thread ID to attach the draft to"),
         ) -> Any:
-            if not isinstance(self.integration, Integration):
-                raise ValueError("Gmail integration not configured.")
-            credentials = await self.integration.resolve()
-            api_key = credentials["token"]
+            api_key = await _resolve_token(self.integration)
             import httpx
 
             message_parts: list[str] = []
@@ -482,15 +483,13 @@ class GmailSendDraft(Tool):
         async def _send_draft(
             draft_id: str = Field(..., description="ID of the draft, as gmail_create_draft returns it"),
         ) -> Any:
-            if not isinstance(self.integration, Integration):
-                raise ValueError("Gmail integration not configured.")
-            credentials = await self.integration.resolve()
+            api_key = await _resolve_token(self.integration)
             import httpx
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=None)) as client:
                 response = await client.post(
                     f"{_BASE_URL}/drafts/send",
-                    headers={"Authorization": f"Bearer {credentials['token']}"},
+                    headers={"Authorization": f"Bearer {api_key}"},
                     json={"id": draft_id},
                 )
                 response.raise_for_status()
@@ -531,10 +530,7 @@ class GmailReply(Tool):
             ),
         ) -> Any:
             save_as_draft = resolve_default("save_as_draft", save_as_draft)
-            if not isinstance(self.integration, Integration):
-                raise ValueError("Gmail integration not configured.")
-            credentials = await self.integration.resolve()
-            api_key = credentials["token"]
+            api_key = await _resolve_token(self.integration)
             import httpx
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
@@ -550,145 +546,148 @@ class GmailReply(Tool):
                 response.raise_for_status()
                 original_message = response.json()
 
-            headers = {header["name"].upper(): header["value"] for header in original_message["payload"]["headers"]}
-            subject = headers.get("SUBJECT", "")
-            from_email = headers.get("FROM", "")
-            to_email = headers.get("TO", "")
-            cc_email = headers.get("CC", "")
-            message_id_header = headers.get("MESSAGE-ID", "")
-            references_header = headers.get("REFERENCES", "")
-            thread_id = original_message["threadId"]
-            date_header = headers.get("DATE", "")
+                headers = {header["name"].upper(): header["value"] for header in original_message["payload"]["headers"]}
+                subject = headers.get("SUBJECT", "")
+                from_email = headers.get("FROM", "")
+                to_email = headers.get("TO", "")
+                cc_email = headers.get("CC", "")
+                message_id_header = headers.get("MESSAGE-ID", "")
+                references_header = headers.get("REFERENCES", "")
+                thread_id = original_message["threadId"]
+                date_header = headers.get("DATE", "")
 
-            original_body_html, original_body_text = _extract_message_body(original_message["payload"])
+                original_body_html, original_body_text = _extract_message_body(original_message["payload"])
 
-            if not subject.startswith("Re:"):
-                reply_subject = f"Re: {subject}"
-            else:
-                reply_subject = subject
-
-            to_recipients = []
-            cc_recipients = []
-
-            if override_recipients:
-                to_recipients = override_recipients
-            elif reply_all:
-                to_recipients.append(from_email.split("<")[-1].replace(">", "").strip())
-                if to_email:
-                    to_recipients.extend([email.strip() for email in to_email.split(",")])
-                if cc_email:
-                    cc_recipients.extend([email.strip() for email in cc_email.split(",")])
-            else:
-                to_recipients.append(from_email.split("<")[-1].replace(">", "").strip())
-
-            message_parts = []
-            message_parts.append(f"To: {', '.join(to_recipients)}")
-
-            if cc_recipients:
-                message_parts.append(f"Cc: {', '.join(cc_recipients)}")
-
-            message_parts.append(f"Subject: {_encode_header(reply_subject)}")
-
-            if message_id_header:
-                message_parts.append(f"In-Reply-To: {message_id_header}")
-                if not reply_to_specific_message and references_header:
-                    message_parts.append(f"References: {references_header} {message_id_header}")
+                if not subject.startswith("Re:"):
+                    reply_subject = f"Re: {subject}"
                 else:
-                    message_parts.append(f"References: {message_id_header}")
+                    reply_subject = subject
 
-            if attachments or content_type == "html" or email_signature:
-                boundary = "----=_NextPart_" + base64.urlsafe_b64encode(str(hash(reply_message)).encode()).decode()[:16]
-                message_parts.append("MIME-Version: 1.0")
-                message_parts.append(f'Content-Type: multipart/mixed; boundary="{boundary}"')
-                message_parts.append("")
+                to_recipients = []
+                cc_recipients = []
 
-                message_parts.append(f"--{boundary}")
-                if content_type == "html":
-                    message_parts.append("Content-Type: text/html; charset=utf-8")
+                if override_recipients:
+                    to_recipients = override_recipients
+                elif reply_all:
+                    to_recipients.append(from_email.split("<")[-1].replace(">", "").strip())
+                    if to_email:
+                        to_recipients.extend([email.strip() for email in to_email.split(",")])
+                    if cc_email:
+                        cc_recipients.extend([email.strip() for email in cc_email.split(",")])
+                else:
+                    to_recipients.append(from_email.split("<")[-1].replace(">", "").strip())
 
-                    signature_html = ""
-                    if email_signature:
-                        signature_parts = ["<br><br>", "<!-- Signature -->"]
-                        if not email_signature.strip().startswith("<div"):
-                            signature_parts.extend(
-                                [
-                                    '<div style="font-size:13px; color:#444; margin-top: 20px;">',
-                                    f"{email_signature}",
-                                    "</div>",
-                                ]
-                            )
-                        else:
-                            signature_parts.append(f"{email_signature}")
-                        signature_html = "\n".join(signature_parts)
+                message_parts = []
+                message_parts.append(f"To: {', '.join(to_recipients)}")
 
-                    quoted_original_html = _build_quoted_html(
-                        from_email=from_email,
-                        date=date_header,
-                        body_html=original_body_html,
-                        body_text=original_body_text,
-                        is_forward=False,
+                if cc_recipients:
+                    message_parts.append(f"Cc: {', '.join(cc_recipients)}")
+
+                message_parts.append(f"Subject: {_encode_header(reply_subject)}")
+
+                if message_id_header:
+                    message_parts.append(f"In-Reply-To: {message_id_header}")
+                    if not reply_to_specific_message and references_header:
+                        message_parts.append(f"References: {references_header} {message_id_header}")
+                    else:
+                        message_parts.append(f"References: {message_id_header}")
+
+                if attachments or content_type == "html" or email_signature:
+                    boundary = (
+                        "----=_NextPart_" + base64.urlsafe_b64encode(str(hash(reply_message)).encode()).decode()[:16]
                     )
+                    message_parts.append("MIME-Version: 1.0")
+                    message_parts.append(f'Content-Type: multipart/mixed; boundary="{boundary}"')
+                    message_parts.append("")
 
-                    body_html = reply_message
-                    if signature_html:
-                        body_html += signature_html
-                    if quoted_original_html:
-                        body_html += quoted_original_html
+                    message_parts.append(f"--{boundary}")
+                    if content_type == "html":
+                        message_parts.append("Content-Type: text/html; charset=utf-8")
 
-                    body_content = "\n".join(
-                        [
-                            "<!DOCTYPE html>",
-                            "<html>",
-                            "  <head>",
-                            '    <meta charset="UTF-8">',
-                            "  </head>",
-                            '  <body style="margin:0; padding:0; font-family: Arial, sans-serif;">',
-                            f"    {body_html}",
-                            "  </body>",
-                            "</html>",
-                        ]
-                    )
+                        signature_html = ""
+                        if email_signature:
+                            signature_parts = ["<br><br>", "<!-- Signature -->"]
+                            if not email_signature.strip().startswith("<div"):
+                                signature_parts.extend(
+                                    [
+                                        '<div style="font-size:13px; color:#444; margin-top: 20px;">',
+                                        f"{email_signature}",
+                                        "</div>",
+                                    ]
+                                )
+                            else:
+                                signature_parts.append(f"{email_signature}")
+                            signature_html = "\n".join(signature_parts)
+
+                        quoted_original_html = _build_quoted_html(
+                            from_email=from_email,
+                            date=date_header,
+                            body_html=original_body_html,
+                            body_text=original_body_text,
+                            is_forward=False,
+                        )
+
+                        body_html = reply_message
+                        if signature_html:
+                            body_html += signature_html
+                        if quoted_original_html:
+                            body_html += quoted_original_html
+
+                        body_content = "\n".join(
+                            [
+                                "<!DOCTYPE html>",
+                                "<html>",
+                                "  <head>",
+                                '    <meta charset="UTF-8">',
+                                "  </head>",
+                                '  <body style="margin:0; padding:0; font-family: Arial, sans-serif;">',
+                                f"    {body_html}",
+                                "  </body>",
+                                "</html>",
+                            ]
+                        )
+                    else:
+                        message_parts.append("Content-Type: text/plain; charset=utf-8")
+                        body_content = reply_message
+                        if email_signature:
+                            body_content += f"\n\n{email_signature}"
+                        body_content += _build_quoted_text(
+                            from_email, date_header, original_body_html, original_body_text
+                        )
+
+                    message_parts.append("Content-Transfer-Encoding: 7bit")
+                    message_parts.append("")
+                    message_parts.append(body_content)
+                    message_parts.append("")
+
+                    if attachments:
+                        for url in attachments:
+                            try:
+                                filename, att_content_type, base64_content = await _download_and_encode_attachment(url)
+
+                                message_parts.append(f"--{boundary}")
+                                message_parts.append(f"Content-Type: {att_content_type}")
+                                message_parts.append("Content-Transfer-Encoding: base64")
+                                message_parts.append(f'Content-Disposition: attachment; filename="{filename}"')
+                                message_parts.append("")
+                                message_parts.append(base64_content)
+                                message_parts.append("")
+                            except ValueError as e:
+                                raise ValueError(f"Warning: Failed to attach {url}: {e}") from e
+
+                    message_parts.append(f"--{boundary}--")
                 else:
                     message_parts.append("Content-Type: text/plain; charset=utf-8")
+                    message_parts.append("")
                     body_content = reply_message
                     if email_signature:
                         body_content += f"\n\n{email_signature}"
                     body_content += _build_quoted_text(from_email, date_header, original_body_html, original_body_text)
+                    message_parts.append(body_content)
 
-                message_parts.append("Content-Transfer-Encoding: 7bit")
-                message_parts.append("")
-                message_parts.append(body_content)
-                message_parts.append("")
+                message = "\r\n".join(message_parts)
+                raw = base64.urlsafe_b64encode(message.encode()).decode()
 
-                if attachments:
-                    for url in attachments:
-                        try:
-                            filename, att_content_type, base64_content = await _download_and_encode_attachment(url)
-
-                            message_parts.append(f"--{boundary}")
-                            message_parts.append(f"Content-Type: {att_content_type}")
-                            message_parts.append("Content-Transfer-Encoding: base64")
-                            message_parts.append(f'Content-Disposition: attachment; filename="{filename}"')
-                            message_parts.append("")
-                            message_parts.append(base64_content)
-                            message_parts.append("")
-                        except ValueError as e:
-                            raise ValueError(f"Warning: Failed to attach {url}: {e}") from e
-
-                message_parts.append(f"--{boundary}--")
-            else:
-                message_parts.append("Content-Type: text/plain; charset=utf-8")
-                message_parts.append("")
-                body_content = reply_message
-                if email_signature:
-                    body_content += f"\n\n{email_signature}"
-                body_content += _build_quoted_text(from_email, date_header, original_body_html, original_body_text)
-                message_parts.append(body_content)
-
-            message = "\r\n".join(message_parts)
-            raw = base64.urlsafe_b64encode(message.encode()).decode()
-
-            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
                 send_data = {"raw": raw}
                 if not reply_to_specific_message:
                     send_data["threadId"] = thread_id
@@ -727,10 +726,7 @@ class GmailSearch(Tool):
             max_results: int = Field(10, description="Maximum number of results"),
             include_attachments: bool = Field(False, description="Include attachment metadata"),
         ) -> Any:
-            if not isinstance(self.integration, Integration):
-                raise ValueError("Gmail integration not configured.")
-            credentials = await self.integration.resolve()
-            api_key = credentials["token"]
+            api_key = await _resolve_token(self.integration)
             import httpx
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
@@ -832,10 +828,7 @@ class GmailAddLabel(Tool):
             email_to_label: str = Field(..., description="Message ID to label"),
             labels: list[str] = Field(..., description="Label names to add"),
         ) -> Any:
-            if not isinstance(self.integration, Integration):
-                raise ValueError("Gmail integration not configured.")
-            credentials = await self.integration.resolve()
-            api_key = credentials["token"]
+            api_key = await _resolve_token(self.integration)
             import httpx
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
@@ -900,10 +893,7 @@ class GmailListLabels(Tool):
             include_system_labels: bool = Field(True, description="Include system labels"),
             include_user_labels: bool = Field(True, description="Include user-created labels"),
         ) -> Any:
-            if not isinstance(self.integration, Integration):
-                raise ValueError("Gmail integration not configured.")
-            credentials = await self.integration.resolve()
-            api_key = credentials["token"]
+            api_key = await _resolve_token(self.integration)
             import httpx
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
@@ -972,10 +962,7 @@ class GmailRemoveLabel(Tool):
             email_to_update: str = Field(..., description="Message ID to update"),
             labels: list[str] = Field(..., description="Label names to remove"),
         ) -> Any:
-            if not isinstance(self.integration, Integration):
-                raise ValueError("Gmail integration not configured.")
-            credentials = await self.integration.resolve()
-            api_key = credentials["token"]
+            api_key = await _resolve_token(self.integration)
             import httpx
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:

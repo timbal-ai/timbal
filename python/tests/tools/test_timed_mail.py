@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 from timbal.platform.integrations import Integration
+from timbal.tools import outlook
 from timbal.tools.gmail import GmailReply, GmailSendDraft
 from timbal.tools.outlook import OutlookForward, OutlookSend
 
@@ -38,13 +39,13 @@ def network(monkeypatch):
     class Network:
         def __init__(self) -> None:
             self.requests: list[tuple[str, str, dict | None]] = []
-            self.failing: set[str] = set()
+            self.failing: dict[str, int] = {}
 
         def respond(self, request: httpx.Request) -> httpx.Response:
             path = request.url.path.split("/me", 1)[1]
             self.requests.append((request.method, path, json.loads(request.content) if request.content else None))
             if f"{request.method} {path}" in self.failing:
-                return httpx.Response(500)
+                return httpx.Response(self.failing[f"{request.method} {path}"])
             return httpx.Response(200, json=ORIGINAL if request.method == "GET" else {"id": "draft1"})
 
     net = Network()
@@ -91,16 +92,66 @@ class TestOutlookSendAt:
         ]
 
     async def test_a_forward_that_could_not_take_the_time_is_not_sent(self, network):
-        network.failing.add("PATCH /messages/draft1")
+        network.failing["PATCH /messages/draft1"] = 500
         result = await _call(OutlookForward, message_id="m1", to=["ana@example.com"], send_at=LATER_IN_MADRID)
         assert result.status.code == "error"
         assert "/messages/draft1/send" not in [path for _, path, _ in network.requests]
+        assert network.requests[-1] == ("DELETE", "/messages/draft1", None)
+
+    async def test_cleanup_failure_preserves_patch_error(self, network):
+        network.failing.update({"PATCH /messages/draft1": 400, "DELETE /messages/draft1": 403})
+        result = await _call(OutlookForward, message_id="m1", to=MAIL["to"], send_at=LATER_IN_MADRID)
+        assert "400" in result.error["message"]
+        assert network.requests[-1][0] == "DELETE"
+
+    async def test_failed_creation_stops_forward(self, network):
+        network.failing["POST /messages/m1/createForward"] = 403
+        result = await _call(OutlookForward, message_id="m1", to=MAIL["to"], send_at=LATER_IN_MADRID)
+        assert result.status.code == "error"
+        assert len(network.requests) == 1
+
+    async def test_uncertain_send_reports_draft_without_deleting_it(self, network):
+        network.failing["POST /messages/draft1/send"] = 503
+        result = await _call(OutlookForward, message_id="m1", to=MAIL["to"], send_at=LATER_IN_MADRID)
+        assert "draft1" in result.error["message"]
+        assert [method for method, _, _ in network.requests] == ["POST", "PATCH", "POST"]
+
+    async def test_fractional_seconds_never_round_down(self, network):
+        result = await _call(OutlookSend, **MAIL, send_at=LATER.replace(microsecond=1).isoformat())
+        expected = (LATER + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert result.output["send_at"] == expected
+        assert network.requests[0][2]["message"]["singleValueExtendedProperties"][0]["value"] == expected
+
+    async def test_time_expires_during_attachment_download(self, network, monkeypatch):
+        clock = MagicMock(wraps=datetime)
+        clock.now.return_value = LATER - timedelta(seconds=1)
+        monkeypatch.setattr(outlook, "datetime", clock)
+
+        def download(request):
+            assert str(request.url) == "https://example.com/a.txt"
+            clock.now.return_value = LATER
+            return httpx.Response(200, content=b"a")
+
+        monkeypatch.setattr(network, "respond", download)
+        attachments = [{"name": "a.txt", "content_url": "https://example.com/a.txt"}]
+        result = await _call(OutlookSend, **MAIL, send_at=LATER_IN_MADRID, attachments=attachments)
+        assert "in the past" in result.error["message"]
+        assert network.requests == []
+
+    async def test_time_expires_while_preparing_forward(self, network, monkeypatch):
+        clock = MagicMock(wraps=datetime)
+        clock.now.side_effect = [LATER - timedelta(seconds=1), LATER]
+        monkeypatch.setattr(outlook, "datetime", clock)
+        result = await _call(OutlookForward, message_id="m1", to=MAIL["to"], send_at=LATER_IN_MADRID)
+        assert "in the past" in result.error["message"]
+        assert [method for method, _, _ in network.requests] == ["POST", "PATCH", "DELETE"]
 
     @pytest.mark.parametrize(
         ("send_at", "reason"),
         [
             ("2020-01-01T08:00:00+01:00", "in the past"),
             ("2999-01-01T08:00:00", "UTC offset"),
+            ("", "ISO 8601"),
             ("next Monday", "ISO 8601"),
         ],
     )
@@ -115,6 +166,12 @@ class TestOutlookSendAt:
 
 
 class TestGmailDrafts:
+    async def test_missing_draft_is_not_retried(self, network):
+        network.failing["POST /drafts/send"] = 404
+        result = await _call(GmailSendDraft, draft_id="gone")
+        assert "404" in result.error["message"]
+        assert network.requests == [("POST", "/drafts/send", {"id": "gone"})]
+
     async def test_send_draft_sends_it_by_id(self, network):
         result = await _call(GmailSendDraft, draft_id="draft1")
         assert result.status.code == "success"
