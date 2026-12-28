@@ -2,7 +2,7 @@ import base64
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from pydantic import Field
 
@@ -368,22 +368,19 @@ class OutlookForward(Tool):
             if comment:
                 body["comment"] = comment
 
+            message_url = f"{_BASE_URL}/me/messages/{quote(message_id, safe='')}"
             headers = {"Authorization": f"Bearer {token}"}
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
                 if not delivery_time:
-                    response = await client.post(
-                        f"{_BASE_URL}/me/messages/{message_id}/forward", headers=headers, json=body
-                    )
+                    response = await client.post(f"{message_url}/forward", headers=headers, json=body)
                     response.raise_for_status()
                     return {"forwarded": True}
 
                 # `forward` sends at once. A forward draft can take the delivery time before it goes.
-                response = await client.post(
-                    f"{_BASE_URL}/me/messages/{message_id}/createForward", headers=headers, json=body
-                )
+                response = await client.post(f"{message_url}/createForward", headers=headers, json=body)
                 response.raise_for_status()
                 draft_id = response.json()["id"]
-                draft_url = f"{_BASE_URL}/me/messages/{draft_id}"
+                draft_url = f"{_BASE_URL}/me/messages/{quote(draft_id, safe='')}"
                 try:
                     response = await client.patch(draft_url, headers=headers, json=_deferred_until(delivery_time))
                     response.raise_for_status()

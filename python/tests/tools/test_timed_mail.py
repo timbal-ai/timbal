@@ -34,19 +34,20 @@ ORIGINAL = {
 
 @pytest.fixture
 def network(monkeypatch):
-    """The requests a tool makes, answered by path; a path in `failing` answers 500."""
+    """The requests a tool makes, answered by path; use raw paths to detect unescaped IDs."""
 
     class Network:
         def __init__(self) -> None:
             self.requests: list[tuple[str, str, dict | None]] = []
+            self.draft_id = "draft1"
             self.failing: dict[str, int] = {}
 
         def respond(self, request: httpx.Request) -> httpx.Response:
-            path = request.url.path.split("/me", 1)[1]
+            path = request.url.raw_path.decode("ascii").split("/me", 1)[1]
             self.requests.append((request.method, path, json.loads(request.content) if request.content else None))
             if f"{request.method} {path}" in self.failing:
                 return httpx.Response(self.failing[f"{request.method} {path}"])
-            return httpx.Response(200, json=ORIGINAL if request.method == "GET" else {"id": "draft1"})
+            return httpx.Response(200, json=ORIGINAL if request.method == "GET" else {"id": self.draft_id})
 
     net = Network()
     client = httpx.AsyncClient
@@ -90,6 +91,32 @@ class TestOutlookSendAt:
             ("PATCH", "/messages/draft1", {"singleValueExtendedProperties": DEFERRED}),
             ("POST", "/messages/draft1/send", None),
         ]
+
+    @pytest.mark.parametrize("mode", ["immediate", "scheduled", "cleanup"])
+    async def test_forward_encodes_ids_as_single_path_segments(self, network, mode):
+        network.draft_id = "draft/a+b=?#%"
+        original = "/messages/msg%2Fa%2Bb%3D%3F%23%25"
+        draft = "/messages/draft%2Fa%2Bb%3D%3F%23%25"
+        if mode == "cleanup":
+            network.failing[f"PATCH {draft}"] = 400
+
+        result = await _call(
+            OutlookForward,
+            message_id="msg/a+b=?#%",
+            to=MAIL["to"],
+            send_at=None if mode == "immediate" else LATER_IN_MADRID,
+        )
+        assert result.status.code == ("error" if mode == "cleanup" else "success")
+        expected = (
+            [("POST", f"{original}/forward")]
+            if mode == "immediate"
+            else [
+                ("POST", f"{original}/createForward"),
+                ("PATCH", draft),
+                ("DELETE", draft) if mode == "cleanup" else ("POST", f"{draft}/send"),
+            ]
+        )
+        assert [(method, path) for method, path, _ in network.requests] == expected
 
     async def test_a_forward_that_could_not_take_the_time_is_not_sent(self, network):
         network.failing["PATCH /messages/draft1"] = 500
