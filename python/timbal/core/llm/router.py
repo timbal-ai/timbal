@@ -18,9 +18,9 @@ from .effort import (
     EffortAPI,
     EffortChange,
     map_reasoning_effort,
+    provider_error_detail,
     requested_effort,
     served_model,
-    set_effort,
     without_effort,
 )
 from .messages import prepare_messages_request
@@ -143,10 +143,7 @@ async def _llm_router(
     # model_params outlive the model they were written for (a Studio publish, a
     # per-call override, a provider reroute), and a run may ask for an effort whatever
     # its model is: send the one this model takes.
-    if reasoning_effort is not None:
-        provider_params = set_effort(provider_params, reasoning_effort, api=api)
-    asked = requested_effort(provider_params)
-    provider_params, effort_change = map_reasoning_effort(model, provider_params, api=api)
+    provider_params, effort_change = map_reasoning_effort(model, provider_params, api=api, override=reasoning_effort)
     if effort_change is not None:
         _note_effort_change(model, effort_change)
 
@@ -221,7 +218,6 @@ async def _llm_router(
     # Safety net for what the catalog can't know (an unannounced reroute, a
     # model it doesn't list): a provider that refuses a request naming an
     # effort gets it once more without one.
-    fallback = without_effort(provider_params)
     emitted = False
     try:
         async for res_chunk in stream(provider_params):
@@ -229,7 +225,15 @@ async def _llm_router(
             yield res_chunk  # type: ignore[return-type]
         return
     except Exception as e:
-        if emitted or fallback is None or asked is None or getattr(e, "status_code", None) != 400:
+        if emitted or getattr(e, "status_code", None) != 400:
+            raise
+        # Messages identifies the rejected option. Some compatible endpoints
+        # only return a generic invalid argument error.
+        if api == "messages" and "effort" not in (provider_error_detail(e) or str(e)).lower():
+            raise
+        fallback = without_effort(provider_params)
+        asked = effort_change.asked if effort_change else requested_effort(provider_params)
+        if fallback is None or asked is None:
             raise
         _note_effort_change(
             model,

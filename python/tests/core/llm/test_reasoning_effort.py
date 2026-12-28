@@ -193,8 +193,11 @@ async def _route(model, provider_params: dict, refuse, **arguments) -> list[dict
     async def create(signature, kwargs):
         inspect.signature(signature).bind_partial(None, **kwargs)
         calls.append(kwargs)
-        if refuse(kwargs):
-            raise _BadRequest("Error code: 400")
+        if reason := refuse(kwargs):
+            error = _BadRequest("Error code: 400")
+            if isinstance(reason, str):
+                error.body = {"error": {"message": reason}}
+            raise error
         return _one_chunk_stream()
 
     client = MagicMock()
@@ -236,7 +239,11 @@ class TestOneEffortForAnyModel:
 
     async def test_a_model_the_catalog_does_not_know_is_asked_again_without_it(self):
         calls = await _route(
-            "anthropic/claude-99", {}, lambda kw: "output_config" in kw, reasoning_effort="high", max_tokens=100
+            "anthropic/claude-99",
+            {},
+            lambda kw: "output_config" in kw and "Unsupported effort",
+            reasoning_effort="high",
+            max_tokens=100,
         )
         assert [c.get("output_config") for c in calls] == [{"effort": "high"}, None]
 
@@ -247,6 +254,76 @@ class TestOneEffortForAnyModel:
             chain, {}, lambda kw: kw["model"].startswith("claude"), reasoning_effort="xhigh", max_tokens=100
         )
         assert calls[0]["output_config"] == {"effort": "high"} and calls[-1]["reasoning_effort"] == "high"
+
+    @pytest.mark.parametrize(
+        "model, expected",
+        [
+            ("anthropic/claude-opus-4-6", {"output_config": {"effort": "low"}}),
+            ("openai/gpt-5", {"reasoning": {"effort": "low"}}),
+            ("google/gemini-3.8-flash", {"reasoning_effort": "low"}),
+        ],
+    )
+    async def test_run_replaces_all_saved_spellings(self, monkeypatch, model, expected):
+        monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+        saved = {"reasoning_effort": "high", "reasoning": {"effort": "max"}, "output_config": {"effort": "high"}}
+        original = deepcopy(saved)
+        [req] = await _route(model, saved, lambda _: False, reasoning_effort="low", max_tokens=100)
+        assert {k: req[k] for k in saved if k in req} == expected
+        assert saved == original
+
+    @pytest.mark.parametrize(
+        "model, field, options",
+        [
+            ("anthropic/claude-opus-4-6", "output_config", {"task_budget": 1}),
+            ("openai/gpt-5", "reasoning", {"summary": "auto"}),
+            ("google/gemini-3.8-flash", "reasoning_effort", {}),
+        ],
+    )
+    async def test_extra_body_cannot_override_the_run_or_restore_a_rejected_effort(
+        self, monkeypatch, model, field, options
+    ):
+        monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+        saved = {"extra_body": {"custom": 1, field: {**options, "effort": "high"} if options else "high"}}
+        original = deepcopy(saved)
+        attempts = []
+
+        def refuse_first(kwargs):
+            attempts.append({**kwargs, **kwargs.get("extra_body", {})})
+            return len(attempts) == 1 and "Unsupported effort"
+
+        await _route(model, saved, refuse_first, reasoning_effort="low", max_tokens=100)
+        first, retry = attempts
+        assert first[field] == ({**options, "effort": "low"} if options else "low")
+        assert retry.get(field) == (options or None)
+        assert first["custom"] == retry["custom"] == 1
+        assert saved == original
+
+    async def test_saved_claude_effort_on_a_chat_model(self):
+        params = {"output_config": {"effort": "max"}, "reasoning": {"summary": "auto"}}
+        [req] = await _route("google/gemini-3.8-flash", params, lambda _: False)
+        assert req["reasoning_effort"] == "high"
+        assert "reasoning" not in req and "output_config" not in req
+
+    async def test_an_extra_body_without_effort_does_not_hide_the_run(self, monkeypatch):
+        monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+        saved = {"extra_body": {"reasoning": {"summary": "auto"}}}
+        [req] = await _route("openai/gpt-5", saved, lambda _: False, reasoning_effort="low")
+        assert {**req, **req.get("extra_body", {})}["reasoning"] == {"effort": "low", "summary": "auto"}
+
+    async def test_unrelated_claude_400_preserves_error_and_trace(self):
+        span = Span(path="llm", call_id="llm", t0=0)
+        get_run_context()._trace[span.call_id] = span
+        set_call_id(span.call_id)
+        calls = []
+
+        def reject(kwargs):
+            calls.append(kwargs)
+            return "max_tokens must be positive"
+
+        with pytest.raises(_BadRequest, match="max_tokens"):
+            await _route("anthropic/claude-opus-4-6", {}, reject, reasoning_effort="low", max_tokens=100)
+        assert len(calls) == 1
+        assert "reasoning_effort" not in span.metadata
 
     async def test_without_one_the_request_is_as_it_was(self):
         [request] = await _route("anthropic/claude-sonnet-5-6", {}, lambda _: False, max_tokens=100)
