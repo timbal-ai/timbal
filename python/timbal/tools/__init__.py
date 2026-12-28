@@ -360,6 +360,7 @@ if TYPE_CHECKING:
         GmailReply,
         GmailSearch,
         GmailSend,
+        GmailSendDraft,
     )
     from .google_analytics import (
         GoogleAnalyticsBatchRunReports,
@@ -1526,6 +1527,7 @@ __all__ = [
     "GmailReply",
     "GmailSearch",
     "GmailSend",
+    "GmailSendDraft",
     "GoogleCalendarCheckFreeSlots",
     "GoogleCalendarCreateEvent",
     "GoogleCalendarDeleteEvent",
@@ -2858,6 +2860,7 @@ _LAZY_IMPORTS = {
     "GmailReply": ".gmail",
     "GmailSearch": ".gmail",
     "GmailSend": ".gmail",
+    "GmailSendDraft": ".gmail",
     "GoogleCalendarCheckFreeSlots": ".google_calendar",
     "GoogleCalendarCreateEvent": ".google_calendar",
     "GoogleCalendarDeleteEvent": ".google_calendar",

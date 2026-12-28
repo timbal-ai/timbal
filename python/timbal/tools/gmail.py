@@ -463,6 +463,42 @@ class GmailCreateDraft(Tool):
         super().__init__(handler=_create_draft, **kwargs)
 
 
+class GmailSendDraft(Tool):
+    name: str = "gmail_send_draft"
+    description: str | None = "Send an existing Gmail draft. The draft is gone once it is sent."
+    integration: Annotated[str, Integration("gmail")] | None = None
+
+    def get_config(self) -> dict[str, Any]:
+        """See base class."""
+        return {
+            **super().get_config(),
+            **self._annotate_config(
+                {"integration": self.integration},
+                required={"integration"},
+            ),
+        }
+
+    def __init__(self, **kwargs: Any) -> None:
+        async def _send_draft(
+            draft_id: str = Field(..., description="ID of the draft, as gmail_create_draft returns it"),
+        ) -> Any:
+            if not isinstance(self.integration, Integration):
+                raise ValueError("Gmail integration not configured.")
+            credentials = await self.integration.resolve()
+            import httpx
+
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=None)) as client:
+                response = await client.post(
+                    f"{_BASE_URL}/drafts/send",
+                    headers={"Authorization": f"Bearer {credentials['token']}"},
+                    json={"id": draft_id},
+                )
+                response.raise_for_status()
+                return response.json()
+
+        super().__init__(handler=_send_draft, **kwargs)
+
+
 class GmailReply(Tool):
     name: str = "gmail_reply"
     description: str | None = "Reply to an email thread in Gmail."
@@ -489,7 +525,12 @@ class GmailReply(Tool):
             content_type: Literal["text", "html"] = Field("text", description='"text" or "html"'),
             email_signature: str | None = Field(None, description="Email signature to append"),
             attachments: list[str] | None = Field(None, description="URLs of files to attach"),
+            save_as_draft: bool = Field(
+                False,
+                description="Save the reply as a draft in its thread instead of sending it. gmail_send_draft sends it.",
+            ),
         ) -> Any:
+            save_as_draft = resolve_default("save_as_draft", save_as_draft)
             if not isinstance(self.integration, Integration):
                 raise ValueError("Gmail integration not configured.")
             credentials = await self.integration.resolve()
@@ -653,9 +694,9 @@ class GmailReply(Tool):
                     send_data["threadId"] = thread_id
 
                 response = await client.post(
-                    f"{_BASE_URL}/messages/send",
+                    f"{_BASE_URL}/drafts" if save_as_draft else f"{_BASE_URL}/messages/send",
                     headers={"Authorization": f"Bearer {api_key}"},
-                    json=send_data,
+                    json={"message": send_data} if save_as_draft else send_data,
                     timeout=httpx.Timeout(10.0, read=None),
                 )
                 response.raise_for_status()
