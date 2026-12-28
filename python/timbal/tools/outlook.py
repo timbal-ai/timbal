@@ -1,13 +1,21 @@
 import base64
+from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from pydantic import Field
 
 from ..core.tool import Tool
 from ..platform.integrations import Integration
+from ..utils import resolve_default
 
 _BASE_URL = "https://graph.microsoft.com/v1.0"
+
+_SEND_AT_DESCRIPTION = (
+    "When to deliver the email, as an ISO 8601 date and time with its UTC offset, such as "
+    '"2027-03-01T08:00:00+01:00". Outlook holds it until then. Leave out to send now.'
+)
 
 
 async def _resolve_token(tool: Any) -> str:
@@ -16,6 +24,45 @@ async def _resolve_token(tool: Any) -> str:
         raise ValueError("Outlook integration not configured.")
     credentials = await tool.integration.resolve()
     return credentials["token"]
+
+
+def _delivery_time(send_at: str | None) -> datetime | None:
+    """`send_at` in UTC as Graph takes it, or None to send now.
+
+    Exchange sends at once when the time has passed, so a past time is refused, and so is one
+    without an offset, which it would read as UTC.
+    """
+    if send_at is None:
+        return None
+    try:
+        at = datetime.fromisoformat(send_at)
+    except ValueError as e:
+        raise ValueError(f"send_at must be an ISO 8601 date and time, not {send_at!r}.") from e
+    if at.tzinfo is None:
+        raise ValueError(f'send_at needs its UTC offset, as in "2027-03-01T08:00:00+01:00". Got {send_at!r}.')
+    at = at.astimezone(UTC)
+    _require_future(at)
+    # Round up once so the final check and Graph use the same deadline.
+    if at.microsecond:
+        at = at.replace(microsecond=0) + timedelta(seconds=1)
+    return at
+
+
+def _graph_time(at: datetime) -> str:
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _require_future(at: datetime) -> None:
+    if at <= datetime.now(UTC):
+        raise ValueError(f"send_at is in the past: {at.isoformat()}.")
+
+
+def _deferred_until(delivery_time: datetime) -> dict[str, Any]:
+    """Message fields that make Exchange hold a sent message until `delivery_time`.
+
+    Graph has no property of its own for it, so this sets MAPI's PidTagDeferredSendTime (0x3FEF).
+    """
+    return {"singleValueExtendedProperties": [{"id": "SystemTime 0x3FEF", "value": _graph_time(delivery_time)}]}
 
 
 class OutlookReadEmails(Tool):
@@ -125,7 +172,9 @@ class OutlookSend(Tool):
             attachments: list[dict[str, Any]] | None = Field(
                 None, description="Attachments with name and content_bytes or content_url"
             ),
+            send_at: str | None = Field(None, description=_SEND_AT_DESCRIPTION),
         ) -> Any:
+            delivery_time = _delivery_time(resolve_default("send_at", send_at))
             token = await _resolve_token(self)
             import httpx
 
@@ -143,6 +192,8 @@ class OutlookSend(Tool):
                 message["bccRecipients"] = _address_list(bcc)
             if reply_to:
                 message["replyTo"] = _address_list(reply_to)
+            if delivery_time:
+                message.update(_deferred_until(delivery_time))
 
             if attachments:
                 attachment_data = []
@@ -174,13 +225,15 @@ class OutlookSend(Tool):
                 message["attachments"] = attachment_data
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+                if delivery_time:
+                    _require_future(delivery_time)
                 response = await client.post(
                     f"{_BASE_URL}/me/sendMail",
                     headers={"Authorization": f"Bearer {token}"},
                     json={"message": message, "saveToSentItems": save_to_sent_items},
                 )
                 response.raise_for_status()
-                return {"sent": True}
+                return {"scheduled": True, "send_at": _graph_time(delivery_time)} if delivery_time else {"sent": True}
 
         super().__init__(handler=_send_email, **kwargs)
 
@@ -303,7 +356,9 @@ class OutlookForward(Tool):
             message_id: str = Field(..., description="ID of the email to forward"),
             to: list[str] = Field(..., description="Recipient email addresses"),
             comment: str | None = Field(None, description="Comment to include with the forwarded email"),
+            send_at: str | None = Field(None, description=_SEND_AT_DESCRIPTION),
         ) -> Any:
+            delivery_time = _delivery_time(resolve_default("send_at", send_at))
             token = await _resolve_token(self)
             import httpx
 
@@ -313,14 +368,35 @@ class OutlookForward(Tool):
             if comment:
                 body["comment"] = comment
 
+            message_url = f"{_BASE_URL}/me/messages/{quote(message_id, safe='')}"
+            headers = {"Authorization": f"Bearer {token}"}
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
-                response = await client.post(
-                    f"{_BASE_URL}/me/messages/{message_id}/forward",
-                    headers={"Authorization": f"Bearer {token}"},
-                    json=body,
-                )
+                if not delivery_time:
+                    response = await client.post(f"{message_url}/forward", headers=headers, json=body)
+                    response.raise_for_status()
+                    return {"forwarded": True}
+
+                # `forward` sends at once. A forward draft can take the delivery time before it goes.
+                response = await client.post(f"{message_url}/createForward", headers=headers, json=body)
                 response.raise_for_status()
-                return {"forwarded": True}
+                draft_id = response.json()["id"]
+                draft_url = f"{_BASE_URL}/me/messages/{quote(draft_id, safe='')}"
+                try:
+                    response = await client.patch(draft_url, headers=headers, json=_deferred_until(delivery_time))
+                    response.raise_for_status()
+                    _require_future(delivery_time)
+                except (httpx.HTTPError, ValueError):
+                    # Only discard drafts we know were never submitted.
+                    with suppress(httpx.HTTPError):
+                        await client.delete(draft_url, headers=headers)
+                    raise
+
+                try:
+                    response = await client.post(f"{draft_url}/send", headers=headers)
+                    response.raise_for_status()
+                except httpx.HTTPError as exc:
+                    raise RuntimeError(f"Check Outlook draft {draft_id} and Sent Items before retrying: {exc}") from exc
+                return {"scheduled": True, "send_at": _graph_time(delivery_time)}
 
         super().__init__(handler=_forward_email, **kwargs)
 
