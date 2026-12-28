@@ -27,10 +27,12 @@ from ..models import _catalog_entry
 #: Effort spellings, lowest to highest. Providers accept different subsets.
 EFFORT_ORDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
-EffortAPI = Literal["chat_completions", "responses"]
+EffortAPI = Literal["chat_completions", "responses", "messages"]
 EFFORT_FIELDS: dict[EffortAPI, str] = {
     "chat_completions": "reasoning_efforts",
     "responses": "responses_reasoning_efforts",
+    # Claude has one API of its own: its models' list is the first one.
+    "messages": "reasoning_efforts",
 }
 
 #: A reroute chain longer than this is a catalog loop, not a reroute.
@@ -132,76 +134,103 @@ def normalize_responses_params(provider_params: dict[str, Any]) -> dict[str, Any
     return params
 
 
+# Chat Completions uses a flat field. Responses and Messages use different objects.
+_NESTED_IN = {"responses": "reasoning", "messages": "output_config"}
+_EFFORT_KEYS = {"reasoning_effort", *_NESTED_IN.values()}
+
+
 def requested_effort(provider_params: dict[str, Any]) -> str | None:
-    """The effort ``provider_params`` ask for, in either spelling."""
+    """Read an effort in any of the three SDK spellings."""
     effort = provider_params.get("reasoning_effort")
     if isinstance(effort, str) and effort.strip():
         return effort
-    reasoning = provider_params.get("reasoning")
-    if isinstance(reasoning, dict):
-        effort = reasoning.get("effort")
-        if isinstance(effort, str) and effort.strip():
-            return effort
+    for name in _NESTED_IN.values():
+        options = provider_params.get(name)
+        if isinstance(options, dict):
+            effort = options.get("effort")
+            if isinstance(effort, str) and effort.strip():
+                return effort
     return None
 
 
-def _with_effort(provider_params: dict[str, Any], effort: str | None) -> dict[str, Any]:
-    """``provider_params`` with the effort replaced (or removed), in the spelling it came in."""
-    params = dict(provider_params)
-    if isinstance(params.get("reasoning_effort"), str):
-        if effort is None:
-            params.pop("reasoning_effort")
-        else:
+def _strip_effort(fields: dict[str, Any]) -> dict[str, Any]:
+    """Copy the request without effort, preserving sibling options in both layers."""
+    params = fields.copy()
+    extra = params.get("extra_body")
+    if isinstance(extra, dict):
+        params["extra_body"] = extra.copy()
+    for layer in (params, params.get("extra_body")):
+        if not isinstance(layer, dict):
+            continue
+        layer.pop("reasoning_effort", None)
+        for name in _NESTED_IN.values():
+            options = layer.get(name)
+            if isinstance(options, dict) and "effort" in options:
+                remaining = layer.pop(name).copy()
+                del remaining["effort"]
+                if remaining:
+                    layer[name] = remaining
+    return params
+
+
+def set_effort(provider_params: dict[str, Any], effort: str | None, *, api: EffortAPI) -> dict[str, Any]:
+    """Write one effort in the destination SDK's spelling, or omit it altogether."""
+    params = _strip_effort(provider_params)
+    name = _NESTED_IN.get(api)
+    for other in _NESTED_IN.values():
+        if other != name:
+            params.pop(other, None)
+
+    if name is None:
+        if effort is not None:
             params["reasoning_effort"] = effort
-    nested = params.get("reasoning")
-    if not isinstance(nested, dict) or "effort" not in nested:
         return params
-    reasoning = dict(nested)
-    if effort is None:
-        reasoning.pop("effort", None)
-    else:
-        reasoning["effort"] = effort
-    if reasoning:
-        params["reasoning"] = reasoning
-    else:
-        params.pop("reasoning", None)
+
+    # The SDK merges extra_body last and replaces whole objects. Combine the
+    # destination's options here so that neither layer can hide the run's effort.
+    extra = params.get("extra_body") or {}
+    options = {**(params.get(name) or {}), **(extra.pop(name, None) or {})}
+    if effort is not None:
+        options["effort"] = effort
+    if options:
+        params[name] = options
     return params
 
 
 def map_reasoning_effort(
-    model_id: str, provider_params: dict[str, Any], today: _dt.date | None = None, *, api: EffortAPI = "chat_completions"
+    model_id: str,
+    provider_params: dict[str, Any],
+    today: _dt.date | None = None,
+    *,
+    api: EffortAPI = "chat_completions",
+    override: str | None = None,
 ) -> tuple[dict[str, Any], EffortChange | None]:
-    """``provider_params`` with the effort the serving model takes, and what changed."""
-    if api == "responses":
+    """Resolve the run or saved effort before writing the serving API's request."""
+    if (
+        override is None
+        and "reasoning_effort" in provider_params
+        and (api == "responses" or "reasoning" in provider_params)
+    ):
+        # A run override supersedes even conflicting saved aliases.
         provider_params = normalize_responses_params(provider_params)
-    elif isinstance(provider_params.get("reasoning"), dict) and requested_effort(provider_params) is not None:
-        # Validate matching aliases before translating a retained Responses object.
-        # Chat Completions accepts only the effort; e.g. summary is Responses-only.
-        provider_params = normalize_responses_params(provider_params)
-        provider_params["reasoning_effort"] = provider_params.pop("reasoning")["effort"]
-
-    asked = requested_effort(provider_params)
+    asked = requested_effort(provider_params) if override is None else override
     if asked is None:
         return provider_params, None
+
     accepted = accepted_efforts(model_id, today, api=api)
-    if accepted is None:
-        return provider_params, None
-    sent = nearest_effort(asked, accepted)
-    if sent == asked:
-        return provider_params, None
-    change = EffortChange(asked=asked, sent=sent, served_by=served_model(model_id, today))
-    return _with_effort(provider_params, sent), change
+    sent = nearest_effort(asked, accepted) if accepted is not None else asked
+    if sent == asked and override is None:
+        # A saved setting already native to this API needs no rewrite.
+        native = _NESTED_IN.get(api, "reasoning_effort")
+        if _EFFORT_KEYS.intersection(provider_params) == {native}:
+            return provider_params, None
+    change = None if sent == asked else EffortChange(asked=asked, sent=sent, served_by=served_model(model_id, today))
+    return set_effort(provider_params, sent, api=api), change
 
 
 def without_effort(provider_params: dict[str, Any]) -> dict[str, Any] | None:
-    """``provider_params`` with the effort left out, or ``None`` when they carry none.
-
-    The router's one retry after a provider refuses a request that named an
-    effort: the catalog was wrong or silent about this model.
-    """
-    if requested_effort(provider_params) is None:
-        return None
-    return _with_effort(provider_params, None)
+    """Prepare a retry only if the request named an effort."""
+    return _strip_effort(provider_params) if requested_effort(provider_params) is not None else None
 
 
 def provider_error_detail(error: BaseException) -> str | None:

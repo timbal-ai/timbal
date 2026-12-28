@@ -63,7 +63,9 @@ Cancellation cannot undo an external action. With `Agent(steering=False)`,
 `steer` and `now` messages wait for another turn.
 
 Pass `options={"max_tokens": 500}` to `send` to change the turn that starts with that message. Options accept
-`model`, `max_tokens` and `temperature`. Validate the user's permission to select a model in your application.
+`model`, `max_tokens`, `temperature` and `reasoning_effort`. Validate the user's permission to select a model in
+your application. `reasoning_effort` is a level from `none` to `max` for whichever model takes the turn. See
+[Thinking and reasoning](/agents#thinking-and-reasoning).
 In a batch, the latest message with options supplies the entire set of overrides. A correction that joins a
 running turn cannot switch its model. Resuming that turn retains its options. Later turns use the session defaults.
 
