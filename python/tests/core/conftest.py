@@ -27,7 +27,9 @@ def mock_provider_http():
 
         def handle(request):
             reply = respond(request)
-            return httpx2.Response(reply.status_code, headers=dict(reply.headers), content=reply.content)
+            # Keep SSE chunks intact for the streaming decoder tests.
+            content = reply.content if reply.is_stream_consumed else reply.aiter_raw()
+            return httpx2.Response(reply.status_code, headers=dict(reply.headers), content=content)
 
         return httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
 

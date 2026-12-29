@@ -232,6 +232,30 @@ class TestSqliteTracingProviderPut:
 
 class TestSqliteTracingProviderGet:
     @pytest.mark.asyncio
+    async def test_history_follows_span_sequence_after_rewrites(self, tmp_path):
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "spans.db")
+        parent = _make_run_context(provider, "parent", parent_id="earlier")
+        # Repeated model calls share a path. Their IDs sort in the opposite order.
+        for i, call_id in enumerate(("z", "a")):
+            span = Span(path="test.step.llm", call_id=call_id, parent_call_id="c1", t0=i, t1=i + 1)
+            span._input_dump = {"messages": ["history 🌍\n" * 2048, {"turn": i}]}
+            parent._trace[call_id] = span
+        await provider.put(parent)
+
+        # A late update can change physical row order without changing span sequence.
+        revised = parent._trace.pop("z")
+        revised._input_dump["messages"].append("revised")
+        parent._trace["z"] = revised
+        await provider.put(parent)
+        child = _make_run_context(provider, "child", parent_id="parent")
+        trace = await provider.get_strict(child)
+        assert trace.parent_id == "earlier"
+        assert [span.call_id for span in trace.as_records()] == ["c1", "z", "a"]
+        assert [span.input for span in trace.get_path("test.step.llm")] == [
+            parent._trace[call_id]._input_dump for call_id in ("z", "a")
+        ]
+
+    @pytest.mark.asyncio
     async def test_returns_none_when_db_missing(self, tmp_path):
         provider = SqliteTracingProvider.configured(_path=tmp_path / "nonexistent.db")
         assert await provider.get(_make_run_context(provider, "child", parent_id="parent")) is None
@@ -637,6 +661,42 @@ class TestPerSpanStorage:
         during, final = sizes[:-1], sizes[-1]
         assert max(during) <= 4  # the finished span, its parent, a new sibling — not the whole run
         assert final >= 60  # the end writes every span once
+
+    async def test_compact_and_fallback_spans_match_the_full_trace(self, tmp_path):
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "spans.db")
+        ctx = _make_run_context(provider, "parent")
+        ctx._trace["c1"]._input_dump = {"text": "世界 🌍\n", "values": [True, None, 42]}
+        child = Span(path="test.step.child", call_id="c2", parent_call_id="c1", t0=1, t1=2)
+        child._input_dump = {"path": tmp_path}
+        ctx._trace["c2"] = child
+        await provider.put(ctx)
+
+        (blob,) = provider._db().conn.execute("SELECT spans FROM runs WHERE run_id = 'parent'").fetchone()
+        expected = json.loads(json.dumps(ctx._trace.model_dump(), default=str))
+        assert json.loads(blob) == expected
+        trace = await provider.get_strict(_make_run_context(provider, "child", parent_id="parent"))
+        assert [span.input for span in trace.as_records()] == [record["input"] for record in expected]
+
+    async def test_span_rows_preserve_exact_inputs_and_take_precedence_over_the_legacy_copy(self, tmp_path):
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "spans.db")
+        ctx = _make_run_context(provider, "parent", parent_id="earlier")
+        model_input = {"messages": [{"text": "🌍", "numbers": [2**95, 1.2345678901234567, 5e-324, -0.0]}]}
+        ctx._trace["c1"]._input_dump = model_input
+        ctx._trace["a"] = Span(path="test.step.child", call_id="a", parent_call_id="c1", t0=1, t1=2)
+        nested = "leaf"
+        for _ in range(250):
+            nested = [nested]
+        ctx._trace["a"]._input_dump = nested
+        await provider.put(ctx)
+        # Invalid UTF-8 makes the read fail if SQLite returns the redundant
+        # full-run copy to Python, even if the caller later discards it.
+        with provider._db().conn as conn:
+            conn.execute("UPDATE runs SET spans = CAST(X'80' AS TEXT) WHERE run_id = 'parent'")
+        trace = await provider.get_strict(_make_run_context(provider, "child", parent_id="parent"))
+        assert trace.parent_id == "earlier"
+        assert [span.call_id for span in trace.as_records()] == ["c1", "a"]
+        assert json.dumps(trace["c1"].input) == json.dumps(model_input)
+        assert trace["a"].input == nested
 
     def test_legacy_blob_rows_still_read(self, tmp_path):
         path = tmp_path / "legacy.db"

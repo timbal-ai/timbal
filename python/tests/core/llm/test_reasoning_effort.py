@@ -197,6 +197,16 @@ class TestRouter:
             await _route("google/gemini-99-unknown", {}, lambda _: True)
         assert "Request contains an invalid argument." in str(info.value)
 
+    async def test_effort_retry_never_replays_a_partial_stream(self):
+        async def late_failure():
+            yield object()
+            raise _BadRequest("late failure")
+
+        with patch(f"{__name__}._one_chunk_stream", side_effect=late_failure) as stream:
+            with pytest.raises(_BadRequest, match="late failure"):
+                await _route("google/gemini-99-unknown", {"reasoning_effort": "none"}, lambda _: False)
+        stream.assert_called_once()
+
     @pytest.mark.asyncio
     async def test_the_retry_happens_once(self):
         with pytest.raises(_BadRequest):

@@ -20,7 +20,7 @@ from anthropic.types import (
     ThinkingDelta,
 )
 from timbal import Agent
-from timbal.collectors.impl.anthropic import AnthropicCollector
+from timbal.collectors.impl.messages import MessagesCollector
 from timbal.core.llm import _llm_router
 from timbal.core.test_model import TestModel
 from timbal.state import set_call_id, set_run_context
@@ -131,10 +131,10 @@ def _make_message_start(msg_id: str = "msg_debug2") -> RawMessageStartEvent:
     )
 
 
-class TestDebug2AnthropicCollectorFix:
+class TestDebug2MessagesCollectorFix:
     def test_empty_text_block_start_stop_omitted_from_result(self):
         _make_collector_context()
-        collector = AnthropicCollector(async_gen=_empty_gen(), start=time.perf_counter())
+        collector = MessagesCollector(async_gen=_empty_gen(), start=time.perf_counter())
         collector.process(_make_message_start())
         collector.process(
             RawContentBlockStartEvent(
@@ -150,7 +150,7 @@ class TestDebug2AnthropicCollectorFix:
 
     def test_thinking_without_visible_text_keeps_thinking_only(self):
         _make_collector_context()
-        collector = AnthropicCollector(async_gen=_empty_gen(), start=time.perf_counter())
+        collector = MessagesCollector(async_gen=_empty_gen(), start=time.perf_counter())
         collector.process(_make_message_start())
         collector.process(
             RawContentBlockStartEvent(
@@ -187,7 +187,7 @@ class TestDebug2AnthropicCollectorFix:
 
     def test_text_on_block_start_seeded_without_deltas(self):
         _make_collector_context()
-        collector = AnthropicCollector(async_gen=_empty_gen(), start=time.perf_counter())
+        collector = MessagesCollector(async_gen=_empty_gen(), start=time.perf_counter())
         collector.process(_make_message_start())
         collector.process(
             RawContentBlockStartEvent(

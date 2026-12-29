@@ -408,6 +408,34 @@ class TestFileContentOpenAIResponses:
         assert fc.to_openai_responses_input() == {"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="}
 
     @pytest.mark.parametrize(
+        "mime, canonical",
+        [
+            ("audio/wav", "audio/wav"),
+            ("audio/mp3", "audio/mpeg"),
+            ("audio/mpeg", "audio/mpeg"),
+            ("audio/x-m4a", "audio/mp4"),
+            ("audio/mp4", "audio/mp4"),
+            ("audio/webm", "audio/webm"),
+            ("audio/ogg", "audio/ogg"),
+        ],
+    )
+    def test_inline_audio_without_system_mime_mapping(self, mime, canonical):
+        with patch("mimetypes.guess_extension", return_value=None):
+            fc = FileContent(file=File(f"data:{mime};base64,UklGRg=="))
+        assert fc.to_openai_responses_input() == {
+            "type": "input_audio",
+            "audio_url": f"data:{canonical};base64,UklGRg==",
+        }
+
+    @pytest.mark.parametrize("mime, fmt", [("audio/wav", "wav"), ("audio/mpeg", "mp3"), ("Audio/X-Wav;rate=16000", "wav")])
+    def test_audio_keeps_chat_completions_shape(self, mime, fmt):
+        fc = FileContent(file=File(f"data:{mime};base64,UklGRg=="))
+        assert fc.to_openai_chat_completions_input() == {
+            "type": "input_audio",
+            "input_audio": {"data": "UklGRg==", "format": fmt},
+        }
+
+    @pytest.mark.parametrize(
         "extension, mime, data",
         [(".webm", "audio/webm", b"\x1aE\xdf\xa3webm\x86\x88A_VORBIS"), (".ogg", "audio/ogg", b"OggS\x00\x02OpusHead")],
     )

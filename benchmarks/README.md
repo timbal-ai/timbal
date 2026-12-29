@@ -3,6 +3,8 @@
 Framework overhead benchmarks. Each subdirectory targets a specific framework or
 internal optimization, and contains scripts, raw results, and methodology notes.
 
+See the [HTTP server benchmarks](live_http/README.md) for a local stress test and opt-in provider calls.
+
 ## Philosophy
 
 All benchmarks measure **pure framework overhead** — what the framework costs on top

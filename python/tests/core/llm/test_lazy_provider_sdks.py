@@ -1,8 +1,4 @@
-"""Provider SDK laziness: openai/anthropic must only load when actually used.
-
-`from timbal import Agent` imports neither SDK; the first LLM call imports
-only the SDK of the provider in use; error classification never imports an
-SDK (an exception can only come from an already-imported one).
+"""Both transports work without importing provider SDKs.
 
 Each test runs in a subprocess so sys.modules assertions are not polluted by
 the rest of the suite.
@@ -48,29 +44,29 @@ class TestLazyProviderSdks:
         )
         assert out.strip() == "False False"
 
-    def test_anthropic_client_resolution_does_not_import_openai(self):
+    def test_anthropic_client_resolution_loads_neither_sdk(self):
         out = _run(
             "import sys\n"
             "from timbal.core.llm import _PROVIDERS, _resolve_client\n"
             "from timbal.state.context import RunContext\n"
             "ctx = RunContext(tracing_provider=None)\n"
             "client, _ = _resolve_client('anthropic', _PROVIDERS['anthropic'], 'sk-fake', None, ctx)\n"
-            "assert type(client).__name__ == 'AsyncAnthropic'\n"
+            "assert type(client).__name__ == 'AnthropicClient'\n"
             "print('openai' in sys.modules, 'anthropic' in sys.modules)\n"
         )
-        assert out.strip() == "False True"
+        assert out.strip() == "False False"
 
-    def test_openai_client_resolution_does_not_import_anthropic(self):
+    def test_openai_client_resolution_loads_neither_sdk(self):
         out = _run(
             "import sys\n"
             "from timbal.core.llm import _PROVIDERS, _resolve_client\n"
             "from timbal.state.context import RunContext\n"
             "ctx = RunContext(tracing_provider=None)\n"
             "client, _ = _resolve_client('openai', _PROVIDERS['openai'], 'sk-fake', None, ctx)\n"
-            "assert type(client).__name__ == 'AsyncOpenAI'\n"
+            "assert type(client).__name__ == 'OpenAIClient'\n"
             "print('openai' in sys.modules, 'anthropic' in sys.modules)\n"
         )
-        assert out.strip() == "True False"
+        assert out.strip() == "False False"
 
     def test_error_classification_with_single_sdk(self):
         """Classifying an anthropic error must work without importing openai."""

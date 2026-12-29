@@ -1,6 +1,7 @@
 """LLM trace labels follow the model dispatched for each call."""
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 from timbal import Agent, FallbackModel, Tool
@@ -30,7 +31,7 @@ def provider_streams(monkeypatch):
 
         return stream, "mock provider"
 
-    monkeypatch.setattr(router, "_resolve_client", lambda *_args: (None, None))
+    monkeypatch.setattr(router, "_resolve_client", AsyncMock(return_value=(None, None)))
     for name in ("prepare_messages_request", "prepare_responses_request", "prepare_chat_completions_request"):
         monkeypatch.setattr(router, name, prepare)
     return calls, failures

@@ -355,7 +355,7 @@ class TestFallbackRouterIntegration:
                 http_client=mock_provider_http("openai", respond),
             ) as openai,
         ):
-            def resolve_client(provider, *_args):
+            async def resolve_client(provider, *_args):
                 return (anthropic if provider == "anthropic" else openai), None
 
             monkeypatch.setattr(router_module, "_resolve_client", resolve_client)

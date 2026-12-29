@@ -1,50 +1,35 @@
-"""Lazy access to provider-SDK exception classes.
+"""Classify Timbal HTTP errors and any SDK exceptions raised by user code.
 
-Importing ``openai`` + ``anthropic`` costs ~460 ms — a third of the entire
-``from timbal import Agent`` import — and these classes are only needed to
-*classify* errors at LLM-call time.
-
-Classification never imports an SDK: an exception can only be an instance of
-a class from an SDK that is already in ``sys.modules`` (it raised it), so the
-tuples are built from whichever provider SDKs the process has actually used.
-An Anthropic-only process therefore never loads ``openai`` at all, and vice
-versa. Rebuilt per call (a few attribute lookups, error paths only) so a
-fallback chain that touches a second provider later is classified correctly.
+Do not import provider libraries just to classify exceptions. Only modules
+already loaded by this process can have produced the exception.
 """
 
 import sys
 
 
 def provider_error_classes() -> dict[str, tuple[type, ...]]:
-    """Exception-class tuples for retry/fallback classification.
-
-    Keys: ``rate_limit``, ``timeout``, ``connection``, ``status``. Each value
-    contains the classes from the provider SDKs currently imported — possibly
-    empty tuples (``isinstance(e, ())`` is False), e.g. for TestModel-only
-    processes where no provider SDK ever loads.
-    """
-    rate_limit: list[type] = []
-    timeout: list[type] = []
-    connection: list[type] = []
-    status: list[type] = []
-
-    openai = sys.modules.get("openai")
-    if openai is not None:
-        rate_limit.append(openai.RateLimitError)
-        timeout.append(openai.APITimeoutError)
-        connection.append(openai.APIConnectionError)
-        status.append(openai.APIStatusError)
-
-    anthropic = sys.modules.get("anthropic")
-    if anthropic is not None:
-        rate_limit.append(anthropic.RateLimitError)
-        timeout.append(anthropic.APITimeoutError)
-        connection.append(anthropic.APIConnectionError)
-        status.append(anthropic.APIStatusError)
-
+    """Build fresh tuples so later imports in a fallback chain are recognized."""
+    modules = [
+        sys.modules[name]
+        for name in ("timbal.core.llm.http_transport", "openai", "anthropic")
+        if sys.modules.get(name) is not None
+    ]
     return {
-        "rate_limit": tuple(rate_limit),
-        "timeout": tuple(timeout),
-        "connection": tuple(connection),
-        "status": tuple(status),
+        "rate_limit": tuple(m.RateLimitError for m in modules),
+        "timeout": tuple(m.APITimeoutError for m in modules),
+        "connection": tuple(m.APIConnectionError for m in modules),
+        "status": tuple(m.APIStatusError for m in modules),
     }
+
+
+def retryable_http_status(exc: BaseException, *, rate_limited: bool = False) -> bool:
+    """Match the provider clients' HTTP retry hints within Timbal's retry budget."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    hint = headers.get("x-should-retry") if headers else None
+    if hint in ("true", "false"):
+        return hint == "true"
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(response, "status_code", None)
+    return rate_limited or status in (408, 409, 429) or (isinstance(status, int) and 500 <= status < 600)

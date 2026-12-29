@@ -1,6 +1,7 @@
 """Foreground cleanup and context ownership across threads and background tasks."""
 
 import asyncio
+import weakref
 
 import pytest
 from timbal import Tool
@@ -8,6 +9,25 @@ from timbal.state import get_call_id, get_parent_call_id, get_run_context, set_r
 from timbal.state.context import RunContext
 from timbal.state.tracing.providers import InMemoryTracingProvider
 from timbal.state.tracing.span import Span
+
+
+async def test_retained_run_context_releases_its_finished_driver():
+    async def handler() -> str:
+        return "ok"
+
+    async def drive():
+        ctx = RunContext(tracing_provider=None)
+        set_run_context(ctx)
+        await Tool(name="probe", handler=handler)().collect()
+        return ctx
+
+    task = asyncio.create_task(drive())
+    ref = weakref.ref(task)
+    ctx = await task
+    del task
+    await asyncio.sleep(0)  # let the loop release its wakeup callback
+    assert ctx.root_span() is not None
+    assert ref() is None
 
 
 @pytest.mark.parametrize("interrupt", [False, True])

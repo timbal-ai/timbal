@@ -11,7 +11,7 @@ import dataclasses
 import inspect
 import types
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -164,6 +164,40 @@ class _Answered:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._writer, name)
+
+
+# Only applies to the single read after a completed SSE answer. A split
+# terminator may arrive on a later loop turn under load.
+_SSE_EOF_TIMEOUT_S = 0.05
+
+
+class _EventStreamBody(httpx.AsyncByteStream):
+    """Give HTTPX a chance to see the end of a completed SSE POST before the SDK closes it.
+
+    MCP 1.x closes the response as soon as the JSON-RPC answer arrives. HTTP/1.1 can only
+    reuse the socket once the body iterator has observed the end of the HTTP message.
+    The answer has already gone to the caller. Probe for EOF once, with a short deadline
+    in case the server keeps streaming. Extra data or a late read failure just costs reuse.
+    """
+
+    def __init__(self, stream: httpx.AsyncByteStream, writer: _Answered) -> None:
+        self.stream = stream
+        self.writer = writer
+        self.chunks = aiter(stream)
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self.chunks
+
+    async def aclose(self) -> None:
+        try:
+            if self.writer.answered:
+                try:
+                    async with asyncio.timeout(_SSE_EOF_TIMEOUT_S):
+                        await anext(self.chunks, None)
+                except (TimeoutError, httpx.TransportError):
+                    pass
+        finally:
+            await self.stream.aclose()
 
 
 class _Requests:
@@ -337,6 +371,17 @@ async def _note_response_headers(response: httpx.Response) -> None:
     answered.response = response  # what a message's POST got (``send_message``: the SDK says nothing of a 404)
     if response.is_success:
         answered.successful_request = response.request
+        # The SDK returns immediately on 202. Consume an explicitly empty HTTP/1.1
+        # acknowledgement so the next POST can reuse the connection.
+        if (
+            response.status_code == 202
+            and not response.is_stream_consumed
+            and response.http_version == "HTTP/1.1"
+            and response.headers.get("content-length") == "0"
+            and "transfer-encoding" not in response.headers
+            and "content-encoding" not in response.headers
+        ):
+            await response.aread()
 
 
 def _iterate_reconnections(transport: Any) -> None:
@@ -502,6 +547,19 @@ def _fail_unanswered(get_session_id: Any) -> _Requests | None:
             ctx.read_stream_writer.read = True
             if requests.headers_only:
                 return
+            if (
+                isinstance(response, httpx.Response)
+                and not response.is_stream_consumed
+                and response.http_version == "HTTP/1.1"
+                and response.headers.get("connection", "").lower() != "close"
+                and isinstance(response.stream, httpx.AsyncByteStream)
+            ):
+                original = response.stream
+                response.stream = _EventStreamBody(original, ctx.read_stream_writer)
+                try:
+                    return await read_sse(response, ctx, *args, **kwargs)
+                finally:
+                    response.stream = original
         return await read_sse(response, ctx, *args, **kwargs)
 
     async def handle_unexpected_content_type(content_type: Any, read_stream_writer: Any, *args: Any, **kwargs: Any):

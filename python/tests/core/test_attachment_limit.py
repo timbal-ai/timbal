@@ -5,6 +5,7 @@ import json
 import os
 import re
 from datetime import timedelta
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -306,7 +307,7 @@ class TestHistoricalAttachments:
             seen.append(messages)
             return lambda: model.stream(messages=messages), "mock"
 
-        monkeypatch.setattr("timbal.core.llm.router._resolve_client", lambda *_args: (None, None))
+        monkeypatch.setattr("timbal.core.llm.router._resolve_client", AsyncMock(return_value=(None, None)))
         monkeypatch.setattr("timbal.core.llm.router.prepare_responses_request", prepare)
         monkeypatch.setattr("timbal.core.llm.router.prepare_chat_completions_request", prepare)
         return seen

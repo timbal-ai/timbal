@@ -27,6 +27,7 @@ from .tracing.providers import (
     TracingProvider,
     _TracingProviderUnset,
 )
+from .tracing.providers.platform import _ParentRead
 from .tracing.span import Span
 from .tracing.trace import Trace
 
@@ -64,8 +65,7 @@ _ABANDONED_CALLS_MAX = 4096
 
 
 def _note_abandoned_call(call_id: str, run_context: "RunContext") -> None:
-    driver = run_context.__dict__.get("_driver")
-    _ABANDONED_CALLS[call_id] = weakref.ref(driver) if driver is not None else None
+    _ABANDONED_CALLS[call_id] = run_context.__dict__.get("_driver")
     if len(_ABANDONED_CALLS) > _ABANDONED_CALLS_MAX:
         del _ABANDONED_CALLS[next(iter(_ABANDONED_CALLS))]
 
@@ -80,7 +80,8 @@ def _left_behind(call_id: str) -> bool:
     if driver is None:
         return False  # who was consuming it is not known: not shown to be a leftover
     try:
-        return driver() is asyncio.current_task()
+        task = driver()
+        return task is not None and task is asyncio.current_task()
     except RuntimeError:  # no running loop here (a thread): not the consumer's task
         return False
 
@@ -390,7 +391,7 @@ class RunContext(BaseModel):
     #       or step body, forked or on a context the handler built and set; a background
     #       child), or that has ended (a task it left running), unless the id is only what a
     #       stream left mid-way left in its consumer's task (``_left_behind``, by ``_driver``:
-    #       the task consuming this run, noted when its root starts). The run is None when it
+    #       a weak reference to the consuming task, noted when the root starts). The run is None when it
     #       cannot be told. The
     #       way up the call chain across runs: an approval reviewer follows it to the agent the
     #       person talks to, since this run's own root agent got its prompt from that call's
@@ -617,7 +618,7 @@ class RunContext(BaseModel):
         self.__dict__["_tracing_provider"] = InMemoryTracingProvider
 
     def _parent_lookup(self) -> Any:
-        """Consume the chat startup lookup once. Admission can change the parent or provider."""
+        """Consume the startup lookup once. Admission can change the parent or provider."""
         read = self.__dict__.pop("_startup_parent", None)
         return read if read is not None and read.matches(self) else self
 
@@ -697,7 +698,8 @@ class RunContext(BaseModel):
                 return True
             if mode == "buffered" and uploads.schedule(self):
                 return True
-        t0 = time.monotonic()
+        metrics = uploads.metrics_on(self._tracing_provider, mode)
+        t0 = time.monotonic() if metrics else None
         try:
             wrote = await uploads.write_through(self, self._tracing_provider.put, mode)
         except Exception as e:
@@ -711,9 +713,11 @@ class RunContext(BaseModel):
             self.__dict__["_trace_unsaved"] = True
             return False
         finally:
-            uploads.count(self, "tracing:wait_ms", round((time.monotonic() - t0) * 1000))
+            if t0 is not None and (wait_ms := round((time.monotonic() - t0) * 1000)):
+                self.update_usage("tracing:wait_ms", wait_ms)
         # Stored either way. A save another one's write held (overlapping saves of a sync provider) is not a write.
-        uploads.count(self, "tracing:saves_coalesced" if wrote is False else "tracing:saves")
+        if metrics:
+            self.update_usage("tracing:saves_coalesced" if wrote is False else "tracing:saves", 1)
         self.__dict__["_trace_unsaved"] = False
         return True
 
@@ -754,6 +758,8 @@ class RunContext(BaseModel):
             if self.parent_id and self._tracing_provider is not None:
                 lookup = self._parent_lookup()
                 try:
+                    if lookup is self and _ParentRead.supported(self._tracing_provider):
+                        lookup = _ParentRead(self)
                     trace = await self._tracing_provider.get(lookup)
                 except Exception as e:
                     # Same degrade-to-empty as a missing trace below: the
@@ -787,8 +793,10 @@ class RunContext(BaseModel):
                     self._session_data.update(root_span.session)
                 elif (
                     lookup is not self
+                    and lookup.matches(self)
                     and isinstance(root_span.status, dict)
                     and root_span.status.get("code") == "success"
+                    and not root_span.usage.get("suspends:required")
                 ):
                     # No mutable session values or pending cards are shared with the history reader.
                     self.__dict__["_startup_parent"] = lookup

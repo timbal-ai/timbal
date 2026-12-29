@@ -1,4 +1,4 @@
-"""Live cross-provider failover probes using real SDKs and provider endpoints.
+"""Live cross-provider failover probes using the HTTP transport and real provider endpoints.
 
 Run with keys in .env (loaded by conftest with override=True):
     uv run pytest python/tests/core/test_fallback_model_integration.py -m integration -v
@@ -41,7 +41,7 @@ async def test_live_cross_provider_auth_fallback(chain, key_scope, monkeypatch):
     if not os.getenv(backup_env):
         pytest.skip(f"Requires {backup_env} in the environment or .env")
 
-    # SDK clients belong to this test's event loop and are closed afterward.
+    # Clients belong to this test's event loop and are closed afterward.
     monkeypatch.setattr(clients, "_CLIENT_CACHE", {})
     invalid_key = "invalid-fallback-test-key"
     failures = []
@@ -79,11 +79,10 @@ async def test_live_cross_provider_auth_fallback(chain, key_scope, monkeypatch):
         # Connection errors or invalid model names must not masquerade as auth probes.
         for exc in failures:
             assert getattr(exc, "status_code", None) in (400, 401, 403), type(exc).__name__
-            # Some SDK errors expose the provider's plain-text reason only on the body.
-            body = getattr(exc, "body", None)
-            reason = f"{exc} {body}" if isinstance(body, str) else str(exc)
-            assert any(word in reason.lower() for word in ("key", "auth", "credential")), type(exc).__name__
-        assert [key[3] for key in clients._CLIENT_CACHE] == list(chain)
+            # The transport keeps the provider's JSON or plain-text reason on the response.
+            reason = exc.response.text.lower()
+            assert any(word in reason for word in ("key", "auth", "credential")), type(exc).__name__
+        assert [client.http.headers["x-provider"] for client in clients._CLIENT_CACHE.values()] == list(chain)
     finally:
         for client in clients._CLIENT_CACHE.values():
             await client.close()

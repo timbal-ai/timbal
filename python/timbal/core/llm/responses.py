@@ -8,6 +8,7 @@ from ...types.message import Message
 from ...utils import transform_schema
 from .effort import normalize_responses_params
 from .prompt_cache import SystemPrompt, apply_openai_prompt_cache_key, openai_responses_instructions, system_prompt_text
+from .retry import _stream_factory
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -208,6 +209,7 @@ def prepare_responses_request(
     # letting dict.update clobber the generated list.
     provider_params = normalize_responses_params(provider_params)
     extra_tools = provider_params.pop("tools", None)
+    extra_headers = {**(provider_params.pop("extra_headers", None) or {}), **request_headers}
     apply_openai_prompt_cache_key(provider, responses_kwargs, provider_params)
     # A caller-supplied `include` extends ours rather than replacing it: dropping
     # `reasoning.encrypted_content` silently would reintroduce the lost-chain-of-thought bug.
@@ -220,9 +222,4 @@ def prepare_responses_request(
     if isinstance(responses_kwargs["input"], list):  # Native input also accepts a plain string.
         _drop_stale_loaded_tools(responses_kwargs["input"], _offered_names(responses_kwargs.get("tools") or []))
 
-    async def _create_stream():
-        res = await client.responses.create(extra_headers=request_headers, **responses_kwargs)
-        async for chunk in res:
-            yield chunk
-
-    return _create_stream, "OpenAI Responses"
+    return _stream_factory(client.responses.create, extra_headers, responses_kwargs), "OpenAI Responses"

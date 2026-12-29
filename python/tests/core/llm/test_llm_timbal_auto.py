@@ -190,7 +190,7 @@ class TestServedModelRelabel:
 
         from openai.types.chat import ChatCompletionChunk
         from openai.types.completion_usage import CompletionUsage
-        from timbal.collectors.impl.openai import ChatCompletionCollector
+        from timbal.collectors.impl.chat_completions import ChatCompletionCollector
         from timbal.state import get_billing_id, set_billing_id, set_call_id
         from timbal.state.tracing.span import Span
 

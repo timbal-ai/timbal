@@ -7,11 +7,9 @@ from typing import Any
 import structlog
 
 from ..errors import FallbackExhausted, ModelStreamStalled
-from .provider_errors import provider_error_classes
+from .provider_errors import provider_error_classes, retryable_http_status
 
 logger = structlog.get_logger("timbal.core.fallback_model")
-
-_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,23 +159,18 @@ class FallbackModel:
 
 
 def is_retryable_provider_error(exc: BaseException) -> bool:
-    # Classes resolved lazily — this runs on an LLM error path, where the SDK
-    # that raised is already imported (see provider_errors).
     if isinstance(exc, ModelStreamStalled):
         # Silent before its first chunk: transient, like a timeout. After it, never (nothing may be repeated).
         return not exc.after_output
     err_cls = provider_error_classes()
     if isinstance(exc, err_cls["rate_limit"]):
-        return True
+        return retryable_http_status(exc, rate_limited=True)
     if isinstance(exc, err_cls["timeout"]):
         return True
     if isinstance(exc, err_cls["connection"]):
         return True
     if isinstance(exc, err_cls["status"]):
-        status_code = getattr(exc, "status_code", None)
-        if status_code is None:
-            status_code = getattr(getattr(exc, "response", None), "status_code", None)
-        return status_code in _RETRYABLE_STATUS_CODES
+        return retryable_http_status(exc)
     if isinstance(exc, StopAsyncIteration):
         return True
 

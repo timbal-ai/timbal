@@ -6285,6 +6285,24 @@ class TestTimbalPlatformMCP:
             await platform_server.close()
 
     @pytest.mark.asyncio
+    async def test_concurrent_clients_keep_independent_sessions(self, platform_server):
+        other = platform_server.model_copy(deep=True)
+        try:
+            async with asyncio.TaskGroup() as group:
+                first = group.create_task(platform_server.resolve())
+                second = group.create_task(other.resolve())
+            assert "whoami" in {tool.name for tool in first.result()}
+            session = other._session
+            assert session is not None and session is not platform_server._session
+            await platform_server.close()
+            whoami = next(tool for tool in second.result() if tool.name == "whoami")
+            result = await whoami().collect()
+            assert result.status.code == "success" and result.output
+            assert other._session is session
+        finally:
+            await asyncio.gather(platform_server.close(), other.close())
+
+    @pytest.mark.asyncio
     async def test_agent_with_platform_mcp(self, platform_server):
         """Full agent loop against the live server, no LLM key needed (TestModel)."""
         from timbal.core.test_model import TestModel

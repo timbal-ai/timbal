@@ -28,7 +28,7 @@ class _ProviderConfig:
     """Environment variable name for the API key (e.g. ``OPENAI_API_KEY``)."""
 
     default_base_url: str | None = None
-    """Default API base URL.  ``None`` uses the SDK default."""
+    """Default base URL. None uses the HTTP client default."""
 
     proxy_name: str = "openai-completions"
     """Platform proxy path segment (e.g. ``openai-responses``, ``anthropic``)."""
@@ -37,7 +37,7 @@ class _ProviderConfig:
     """Appended to the proxy URL.  Anthropic uses ``""``."""
 
     client_type: Literal["openai", "anthropic"] = "openai"
-    """Which SDK client to create."""
+    """Which authentication headers and endpoints the HTTP client exposes."""
 
     flatten_text_content: bool = False
     """Flatten text-only content arrays to plain strings for providers with incomplete Chat Completions support."""

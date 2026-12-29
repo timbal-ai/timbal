@@ -146,7 +146,7 @@ Use the Responses API (Timbal's default) for tools and [audio input](https://dev
 
 ### Using GPT-6.2 and GPT-6
 
-Use the Responses API for reasoning with tools. With `TIMBAL_OPENAI_API=chat_completions`, function calling on the older GPT-6 Sol and GPT-6 Luna requires `model_params={"reasoning_effort": "none"}`. GPT-6.2 Astra/Sol, GPT-6.1 Sol and GPT-6 Astra require Responses for tool calling.
+Use the Responses API for reasoning with tools. With `TIMBAL_OPENAI_API=chat_completions`, function calling on the older GPT-6 Sol and GPT-6 Luna requires `model_params={"reasoning_effort": "none"}`. GPT-6.3 Astra, GPT-6.2 Astra/Sol, GPT-6.1 Sol and GPT-6 Astra require Responses for tool calling.
 
 GPT-6.2 Astra/Sol, GPT-6 Astra and GPT-6.1 Sol offer [Ultrafast](https://developers.openai.com/api/docs/guides/ultrafast-mode) at **6x** Standard, including cache and long-context rates, using `model_params={"service_tier": "ultrafast"}`. Usage uses `_ultrafast` units. GPT-6.2 Astra/Sol are promotionally **3x** through February 28, 2027 and 6x from March 1, 2027; the catalog meters at the 6x list rate, so costs are overestimated until then.
 GPT-6.1 Sol's Ultrafast input / output / cached input / cache writes cost **&#36;12 / &#36;60 / &#36;0.60 / &#36;15** per 1M tokens;

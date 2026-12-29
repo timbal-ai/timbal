@@ -39,7 +39,19 @@ Runs execute on their own task, decoupled from the HTTP response. When a client 
 
 Finished runs stay readable for a retention window (default 5 minutes, `JobStore(retention_secs=…)`) so a client that dropped right at the end can still collect the tail.
 
+After a stream finishes, a background worker can compress its retained JSON in independently readable blocks. Live readers keep their current page. The retention window, cursors and eviction limits still use the original events and byte counts. Install `timbal[server,zstd]` to enable this automatically. Without Zstandard, the server keeps the original uncompressed log. Small logs, logs over 32 MiB, and jobs that finish while the compression queue is full stay readable in their original form.
+
 Only `/stream` keeps a replayable log. A `/run` is read to completion by the one request that started it and nothing can reconnect to it, so its events are dropped as they are consumed rather than held — otherwise every non-streaming request would pin a whole run's deltas in memory for five minutes after answering. `/runs/{run_id}/events` reports `expired: true` for a `/run`.
+
+### Smaller live streams
+
+`POST /stream` sends full events by default. For a UI that only needs the result, use `POST /stream?include_inputs=false`. This omits the top-level `input` on each `OUTPUT` event, including repeated model history. Tool results, nested fields, deltas, errors and SSE ids stay intact.
+
+The server still records the original events for replay and uses their full size for eviction. Trace storage is unchanged. Read `GET /runs/{run_id}/events?after=0` to inspect the full inputs, or pass `include_inputs=false` again to resume the smaller view. The flag only controls response size. It does not redact data or restrict access.
+
+To compress either view, install `timbal[server,zstd]` and request `POST /stream?include_inputs=false&compress=true` with `Accept-Encoding: zstd`. The server flushes each event immediately. It falls back to plain SSE if the codec is unavailable or the client does not advertise Zstd. The default `compress=false` keeps existing streams unchanged even for clients that advertise Zstd automatically.
+
+On busy workers, per-event compression can increase cancellation latency. If you send `POST /cancel/{run_id}` during a stream, leave room in the client pool for that request. An idle keep-alive connection can reduce the delay. On supported systems, Uvicorn can use `uvloop` and `httptools` when installed. Both are optional.
 
 ### Reconnecting
 
@@ -49,6 +61,7 @@ Only `/stream` keeps a replayable log. A `/run` is read to completion by the one
 |---|---|
 | `after` | Last `seq` seen (exclusive). Default `0` = from the start. |
 | `limit` | Max events per response, clamped to 1–2000. Default `500`. |
+| `include_inputs` | Include the top-level `input` on `OUTPUT` events. Defaults to `true` for every request. |
 | `wait_ms` | Long-poll budget, clamped to 0–30000. Default `0` (return immediately). When `>0` and nothing is available past `after`, the request blocks until an event arrives, the run ends, or the timeout elapses. |
 
 ```json

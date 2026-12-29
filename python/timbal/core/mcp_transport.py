@@ -18,6 +18,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
+from ._http_trust import load_trust as _load_trust
 from .mcp_requests import (
     _end_with_callers,
     _fail_unanswered,
@@ -185,7 +186,9 @@ async def _reject_redirect(response: httpx.Response) -> None:
 @asynccontextmanager
 async def connect_http(server: "MCPServer") -> AsyncIterator[ClientSession]:
     assert server.url is not None
+    verify = await _load_trust()
     async with httpx.AsyncClient(
+        verify=verify,
         headers=server.headers if server.headers else None,
         auth=server.auth,
         timeout=_http_timeout(server),

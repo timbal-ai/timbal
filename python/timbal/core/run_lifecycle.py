@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+import weakref
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any
 
@@ -200,7 +201,12 @@ class Invocation:
         ctx = self.context
         ctx._trace[self.call_id] = span
         if ctx._loop is None:
-            ctx.__dict__.update(_loop=asyncio.get_running_loop(), _driver=_CURRENT_TASK())
+            # A task's context already holds the run. Only remember its identity
+            # for abandoned streams, otherwise the finished task retains itself.
+            driver = _CURRENT_TASK()
+            ctx.__dict__.update(
+                _loop=asyncio.get_running_loop(), _driver=weakref.ref(driver) if driver is not None else None
+            )
         self.installed = None
         if resume or background is not None:
             task_id = ctx._install_resume_values(self.call_id, resume) if resume else None

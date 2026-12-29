@@ -2,6 +2,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .base import BaseCollector
+from .impl import ProviderEvent
 from .impl.default import DefaultCollector
 
 
@@ -21,6 +22,8 @@ class CollectorRegistry:
 
     def get_collector_type(self, event: Any) -> type[BaseCollector] | None:
         """Get the appropriate collector type for the given event."""
+        if isinstance(event, ProviderEvent):
+            return event.collector
         if self.lazy_loader is not None:
             self.lazy_loader(event)
         for collector_type in self._collector_types:

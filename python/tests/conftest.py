@@ -249,6 +249,7 @@ def clear_in_memory_tracing_storage():
         PlatformTracingProvider._retries.clear()
         PlatformTracingProvider._closing = False
         platform_module._TRACE_POOLS.clear()
+        platform_module._SERVER_TRACE_POOLS.clear()
         PlatformTracingProvider._oversized.clear()
 
     clear()

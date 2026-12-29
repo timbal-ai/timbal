@@ -8,7 +8,7 @@ Transcribe audio files in a `pre_hook` before processing.
 For a live microphone conversation with streaming responses and interruptions, see [Voice Agents](/voice).
 
 <Note>
-This example uses OpenAI's transcription API, but you can use any transcription service (ElevenLabs, Google Cloud, or custom implementations).
+This example calls OpenAI's transcription API directly. Install its SDK with `pip install openai`. You can also use ElevenLabs, Google Cloud, or a custom transcription service.
 </Note>
 
 The `[Audio]` prefix is added to the transcribed text to clearly indicate that the content originated from an audio file. This helps the agent understand the context and source of the information, which can be useful for:

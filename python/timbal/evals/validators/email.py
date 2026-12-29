@@ -1,15 +1,20 @@
+from functools import cache
 from typing import Literal
 
-from pydantic import BaseModel, EmailStr, ValidationError, model_validator
+from pydantic import EmailStr, TypeAdapter, ValidationError, model_validator
 
 from .base import BaseValidator
 from .context import ValidationContext
 
 
-class _EmailModel(BaseModel):
-    """Helper model for email validation."""
-
-    email: EmailStr
+@cache
+def _email_adapter() -> TypeAdapter:
+    # All validators are imported when the registry is loaded. Only email!
+    # needs Pydantic's optional email-validator dependency.
+    try:
+        return TypeAdapter(EmailStr)
+    except ImportError as exc:
+        raise ImportError("Install timbal[evals] to use the email! validator.") from exc
 
 
 class EmailValidator(BaseValidator):
@@ -37,9 +42,8 @@ class EmailValidator(BaseValidator):
 
         actual_value = actual_value.strip()
 
-        # Use Pydantic model to validate email
         try:
-            _EmailModel(email=actual_value)
+            _email_adapter().validate_python(actual_value)
             is_valid_email = True
         except ValidationError:
             is_valid_email = False

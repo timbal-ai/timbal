@@ -323,7 +323,7 @@ class TestRetryOnError:
         with patch("asyncio.sleep", side_effect=mock_sleep):
             with pytest.raises(OpenAIRateLimitError):
                 async for _ in _retry_on_error(
-                    rate_limited_stream, max_retries=3, retry_delay=1.0, context="Test", fail_fast_rate_limit=True,
+                    rate_limited_stream, max_retries=3, retry_delay=1.0, context="Test", fail_fast_rate_limit=True
                 ):
                     pass
 
@@ -341,12 +341,12 @@ class TestRetryOnError:
         async def rate_limited_stream():
             nonlocal attempt_count
             attempt_count += 1
-            raise OpenAIAPIStatusError("Too many requests", response=response, body=None)
+            raise OpenAIAPIStatusError("Too many requests", response=response, body={"message": "Daily limit reached"})
             yield
 
-        with pytest.raises(OpenAIAPIStatusError):
+        with pytest.raises(OpenAIAPIStatusError, match="Daily limit reached"):
             async for _ in _retry_on_error(
-                rate_limited_stream, max_retries=3, retry_delay=0.01, context="Test", fail_fast_rate_limit=True,
+                rate_limited_stream, max_retries=3, retry_delay=0.01, context="Test", fail_fast_rate_limit=True
             ):
                 pass
 
@@ -369,7 +369,7 @@ class TestRetryOnError:
 
         chunks = []
         async for chunk in _retry_on_error(
-            flaky_stream, max_retries=2, retry_delay=0.01, context="Test", fail_fast_rate_limit=True,
+            flaky_stream, max_retries=2, retry_delay=0.01, context="Test", fail_fast_rate_limit=True
         ):
             chunks.append(chunk)
 
