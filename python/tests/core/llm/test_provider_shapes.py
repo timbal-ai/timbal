@@ -324,6 +324,56 @@ async def test_sdk_history_on_the_wire(wire, monkeypatch, api, option):
     assert params[field] == [*history, prompt]
 
 
+@pytest.mark.parametrize("stage", ["max_tokens", "client", "attachments", "effort"])
+async def test_setup_failure_leaves_provider_iterators_unread(wire, monkeypatch, stage):
+    from unittest.mock import AsyncMock
+
+    from timbal.core.llm import _llm_router
+
+    if stage in ("client", "attachments"):
+        target = "_resolve_client" if stage == "client" else "load_attachments"
+        monkeypatch.setattr(f"timbal.core.llm.router.{target}", AsyncMock(side_effect=ValueError(stage)))
+    message = {"role": "user", "content": "hello"}
+    params = {"messages": iter([message])}
+    if stage == "effort":
+        params.update(reasoning_effort="high", reasoning={"effort": "low"})
+    with pytest.raises(ValueError, match=stage):
+        async for _ in _llm_router(
+            model=OPENAI if stage == "effort" else ANTHROPIC,
+            provider_params=params,
+            max_tokens=64 if stage != "max_tokens" else None,
+        ):
+            pytest.fail("unexpected provider event")
+    assert list(params["messages"]) == [message]
+    assert not wire.calls
+
+
+@pytest.mark.parametrize("api", ["messages", "responses", "chat_completions"])
+async def test_fallback_replays_one_shot_history_and_tools(wire, monkeypatch, api):
+    from timbal import FallbackModel, ModelEntry
+    from timbal.core.llm import _llm_router
+
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", api)
+    wire.replies.extend([httpx.Response(503), ok_reply(api)])
+    model = ANTHROPIC if api == "messages" else OPENAI
+    field = "input" if api == "responses" else "messages"
+    part = {"type": "input_text" if api == "responses" else "text", "text": "hello"}
+    function = {"name": "lookup", "parameters": {"type": "object"}}
+    tool = {"type": "function", **function}
+    if api == "messages":
+        tool = {"name": "lookup", "input_schema": {"type": "object"}}
+    elif api == "chat_completions":
+        tool = {"type": "function", "function": function}
+    params = {field: iter([{"role": "user", "content": iter([part])}]), "tools": iter([tool])}
+    chain = FallbackModel(ModelEntry(model, max_retries=0), model + "-backup")
+    async for _ in _llm_router(model=chain, provider_params=params, max_tokens=64):
+        pass
+    first, second = [json.loads(call.content) for call in wire.calls]
+    assert first["model"] != second["model"]
+    assert first[field] == second[field] == [{"role": "user", "content": [part]}]
+    assert first["tools"] == second["tools"] == [tool]
+
+
 @pytest.mark.parametrize("api", ["messages", "responses", "chat_completions"])
 async def test_one_shot_history_survives_retry(wire, monkeypatch, api):
     from pydantic import BaseModel
