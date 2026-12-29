@@ -40,6 +40,7 @@ from .providers import (
     AudioInputConfig,
     SpeechToText,
     TranscriptEvent,
+    _TranscriptQueue,
     reported_language,
 )
 
@@ -242,7 +243,7 @@ class _DeepgramSTTBase(SpeechToText):
         self._flusher: asyncio.Task[None] | None = None
         self._keepalive: asyncio.Task[None] | None = None  # Nova only
         self._receiver: asyncio.Task[None] | None = None
-        self._queue: asyncio.Queue[TranscriptEvent | None] = asyncio.Queue()
+        self._queue = _TranscriptQueue()
         self._input_config: AudioInputConfig | None = None
         # Entity patience sets ``eager_suppressed`` while a number, spelled
         # sequence, email, or code is still open. EagerEndOfTurn is then not
@@ -828,6 +829,8 @@ class DeepgramFluxSTT(_DeepgramSTTBase):
                     # ``languages`` is on every TurnInfo of flux-general-multi (English-only Flux sends none).
                     language = reported_language(msg.get("languages"))
                     await self._queue.put(TranscriptEvent(type="committed", text=text, language=language))
+                else:
+                    self._queue.after_empty = True
             elif event in ("Update", "StartOfTurn"):
                 if text:
                     await self._queue.put(TranscriptEvent(type="partial", text=text))
@@ -986,10 +989,13 @@ class DeepgramNovaSTT(_DeepgramSTTBase):
                     self._segment_language = (words, language)
             # speech_final only rides on is_final frames; a Finalize response
             # (from_finalize) also arrives as is_final and must flush too.
-            if (speech_final or msg.get("from_finalize")) and self._segments:
-                await self._queue.put(self._take_utterance())
-            elif msg.get("from_finalize"):
-                self._empty_answer_at = time.monotonic()  # a Finalize with no words: nothing to pass on
+            if speech_final or msg.get("from_finalize"):
+                if self._segments:
+                    await self._queue.put(self._take_utterance())
+                else:
+                    self._queue.after_empty = True
+                    if msg.get("from_finalize"):
+                        self._empty_answer_at = time.monotonic()
             return
         if mt == "UtteranceEnd":
             # Only reachable when the caller opted into utterance_end_ms.

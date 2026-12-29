@@ -52,6 +52,7 @@ from .providers import (
     SpeechToText,
     TextToSpeech,
     TranscriptEvent,
+    _TranscriptQueue,
 )
 
 logger = structlog.get_logger("timbal.voice.munsit")
@@ -212,7 +213,7 @@ class MunsitStreamSTT(SpeechToText):
         self._flusher: asyncio.Task[None] | None = None
         self._keepalive: asyncio.Task[None] | None = None
         self._receiver: asyncio.Task[None] | None = None
-        self._queue: asyncio.Queue[TranscriptEvent | None] = asyncio.Queue()
+        self._queue = _TranscriptQueue()
         self._segments: list[str] = []
         self._flush_bytes = int(16_000 * _STT_AUDIO_FLUSH_INTERVAL * 2)
 
@@ -352,6 +353,8 @@ class MunsitStreamSTT(SpeechToText):
                 utterance = " ".join(self._segments)
                 self._segments = []
                 await self._queue.put(TranscriptEvent(type="committed", text=utterance))
+            else:
+                self._queue.after_empty = True
             return
         if mt == "UtteranceEnd":
             # Fires right after the final Results of a completed turn, so the

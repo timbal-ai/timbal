@@ -36,7 +36,7 @@ import re
 import time
 import unicodedata
 from collections import deque
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Collection, Coroutine
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -55,7 +55,7 @@ from ..core.llm.prompt_cache import (
     system_prompt_text,
 )
 from ..core.session_scheduler import Followup, OnBusy, SessionScheduler, apply_message_options, is_parked
-from ..core.voice_context import CURRENT_VOICE_SESSION, CallControl
+from ..core.voice_context import CURRENT_VOICE_SESSION, CallControl, get_call_control
 from ..guardrails.types import GuardrailContext, GuardrailStage
 from ..state import get_run_context, set_run_context
 from ..state.background import (
@@ -111,6 +111,7 @@ from .config import (
     validate_digit_readback_lengths,
     validate_pronunciations,
 )
+from .dtmf import DEFAULT_DTMF_TIMEOUT_SECS, KEYPAD_ENTRY, KEYPAD_PREFIX, KeypadBuffer
 from .entity_patience import (
     FLUX_PATIENCE_EOT_THRESHOLD,
     apply_entity_patience,
@@ -146,11 +147,13 @@ from .language import (
     reply_language_instruction,
     resolve_reply_language,
     with_reply_language,
+    written_language,
 )
 from .listening import (
     DRAIN_SECS,
     LISTENING,
     SETTLE_SECS,
+    LineStart,
     PersonListener,
     TranscriberFeed,
     ended_note,
@@ -168,6 +171,7 @@ from .providers import (
     TranscriptEvent,
     TTSStream,
 )
+from .remote_session import RemoteVoiceSession
 from .segments import clause_boundary_ends, sentence_boundary_ends, word_count
 from .speculative import (
     AudioHold,
@@ -197,6 +201,7 @@ from .turn_detection import (
     _ends_unfinished,
     _is_pure_backchannel,
     _is_same_user_utterance_refinement,
+    _join_held,
     _likely_stt_echo,
     _normalize_spoken,
     ends_with_question,
@@ -392,6 +397,8 @@ def _merged_deferred(prev: str, text: str) -> str:
         return text
     if not text:
         return prev
+    if text.startswith(KEYPAD_PREFIX):
+        return f"{prev.rstrip()} {text}"  # typed, not transcribed: one like the last is one more
     if text.startswith(prev) or _is_same_user_utterance_refinement(prev, text):
         return text if len(text) >= len(prev) else prev
     return f"{prev.rstrip()} {text.lstrip()}"
@@ -586,14 +593,21 @@ def _extra_float(extra: dict, key: str, default: float | None) -> float | None:
 CallTransferOutcome = Literal["transferred", "failed", "cancelled", "closed"]
 
 
-def current_voice_session() -> VoiceSession | None:
+def current_voice_session() -> VoiceSession | RemoteVoiceSession | None:
     """The :class:`VoiceSession` running the calling code, or ``None`` outside a call.
 
     Set for everything a running session starts — its turns, the tools those
     turns call, and tasks spawned from either — so a tool can hand the live
     call to work that reports back later through :meth:`VoiceSession.notify`.
+
+    On a phone call whose audio the platform runs, the session is in another
+    process: this returns a :class:`~timbal.voice.remote_session.RemoteVoiceSession`,
+    which passes the main requests on to it.
     """
-    return _current_voice_session.get()
+    session = _current_voice_session.get()
+    if session is None and (control := get_call_control()) is not None:
+        return RemoteVoiceSession(control)
+    return session
 
 
 async def _no_audio_score() -> float | None:
@@ -983,21 +997,14 @@ _GOODBYE_MENTION_LEADS = frozenset(
 # will see you tomorrow", "la oferta vale hasta el lunes", "can I come in and see you tomorrow"), and it does
 # not end the call: a goodbye missed for it keeps the call up until the caller says one again, a false one
 # hangs up on a caller who is still talking. "sí" is left out: with its accent folded it is also "if".
-_CLOSING_WORDS = frozenset(
+_CLOSING_REPLIES = frozenset(
     _HANGUP_ACKS
     | _BACKCHANNEL_WORDS
     | _BACKCHANNEL_PHRASES
     | set(_FAREWELL_INTERJECTIONS)
-    | _FAREWELL_PHRASE_FORMS
-    | {"then", "for now", "for today"}
-    # Thanks, how much, and for what.
+    # Thanks.
     | {"thank u", "thx", "ta", "cheers", "many thanks", "much appreciated", "appreciate it", "appreciate that"}
     | {"i appreciate it", "really appreciate it", "i really appreciate it", "gracies", "merci"}
-    | {"so much", "very much", "a lot", "a million", "again", "muchas", "muchisimas", "moltes", "mil"}
-    | {"for calling", "for your help", "for all your help", "for the help", "for all the help", "for helping"}
-    | {"for helping me", "for your time", "for your patience", "for the info", "for the information"}
-    | {"for everything", "for that", "por todo", "por tu ayuda", "por su ayuda", "por la ayuda", "por llamar"}
-    | {"por tu tiempo", "por su tiempo", "per tot", "per l'ajuda", "per la teva ajuda", "per la seva ajuda"}
     # Done, and pleased with it.
     | {"that's all", "that is all", "thats all", "that's it", "that is it", "thats it", "that's everything"}
     | {"that is everything", "i'm done", "i am done", "im done", "i'm good", "i am good", "im good", "i'm fine"}
@@ -1032,12 +1039,23 @@ _CLOSING_WORDS = frozenset(
     | {"buenas noches", "buen fin de semana", "cuidate", "cuidese", "venga", "dale", "hala", "res mes"}
     | {"aixo es tot", "aixo era tot", "perfecte", "molt amable", "bon dia", "bona nit", "bona tarda"}
     | {"que vagi be", "doncs res", "vinga", "igualment", "una abracada"}
+) - {"si"}
+# A modifier or a form of address can accompany a closing, but cannot end the call on its own.
+_CLOSING_MODIFIERS = frozenset(
+    {"then", "for now", "for today"}
+    | {"so much", "very much", "a lot", "a million", "again", "muchas", "muchisimas", "moltes", "mil"}
+    | {"for calling", "for your help", "for all your help", "for the help", "for all the help", "for helping"}
+    | {"for helping me", "for your time", "for your patience", "for the info", "for the information"}
+    | {"for everything", "for that", "por todo", "por tu ayuda", "por su ayuda", "por la ayuda", "por llamar"}
+    | {"por tu tiempo", "por su tiempo", "per tot", "per l'ajuda", "per la teva ajuda", "per la seva ajuda"}
     # Who the caller is talking to.
     | {"mate", "man", "guys", "you guys", "buddy", "dude", "pal", "bro", "love", "love you", "dear", "hon"}
     | {"honey", "folks", "everyone", "everybody", "y'all", "you all", "sir", "ma'am", "maam", "madam", "miss"}
     | {"boss", "chief", "senor", "senora", "senorita", "guapa", "guapo", "carino", "tio", "tia", "chicos"}
     | {"chicas", "amigo", "amiga", "jefe", "hombre", "maja", "majo", "noi", "noia", "nois", "maco", "maca"}
-) - {"si"}
+)
+_CLOSING_REPLIES |= _CLOSING_MODIFIERS
+_CLOSING_WORDS = _CLOSING_REPLIES | _FAREWELL_PHRASE_FORMS
 # Closing words that may only lead into a farewell phrase: after it they open more words ("see you tomorrow
 # and ...", "hasta mañana, bueno ...").
 _CLOSING_LEAD_INS = frozenset(
@@ -1502,7 +1520,7 @@ def _hangup_utterance_kind(text: str) -> str:
     return "retract"
 
 
-def _answers_farewell(text: str, asked: str = "") -> bool:
+def _answers_farewell(text: str, asked: str = "", *, allow_wishes: bool = False) -> bool:
     """While a hangup is open, ``text`` is the caller answering the goodbye, not taking it back.
 
     An acknowledgement, another goodbye, or a partial of one ("Al", "Alri", "Oka"). A final that is
@@ -1512,9 +1530,15 @@ def _answers_farewell(text: str, asked: str = "") -> bool:
     answering: a farewell phrase that answers its question does not answer the goodbye
     (``_farewell_phrase_answers``).
     """
-    return (
-        bool(text.strip()) and _hangup_utterance_kind(text) != "retract" and not _farewell_phrase_answers(text, asked)
-    )
+    if not text.strip() or _farewell_phrase_answers(text, asked):
+        return False
+    if _hangup_utterance_kind(text) != "retract":
+        return True
+    # Live can finish on a reciprocal wish without another model turn. A question or a modifier alone keeps it open.
+    if not allow_wishes or "?" in text or "？" in text or _asks(asked):
+        return False
+    words = _normalize_spoken(text).split()
+    return _closing_words(words, _CLOSING_REPLIES) and not _closing_words(words, _CLOSING_MODIFIERS)
 
 
 def _farewell_phrase_answers(text: str, asked: str) -> bool:
@@ -1840,6 +1864,7 @@ class VoiceSession:
         tts_tempo: float | None = None,
         tts_rhythm: SpeechRhythm | dict[str, Any] | bool | None = None,
         hangup_grace_secs: float | None = None,
+        dtmf_timeout_secs: float | None = DEFAULT_DTMF_TIMEOUT_SECS,
         turn_timeout_secs: float = DEFAULT_TURN_TIMEOUT_SECS,
         turn_timeout_fallback: str | None = DEFAULT_TURN_TIMEOUT_FALLBACK,
         vad_endpointing: bool | VadEndpointer | None = None,
@@ -1962,6 +1987,11 @@ class VoiceSession:
         # Confirmation window after end_call's goodbye. 0 hangs up as soon as
         # that audio has been heard — the historical behaviour.
         self.hangup_grace_secs = normalize_hangup_grace_secs(hangup_grace_secs)
+        #: Pause that ends a keypad entry (:meth:`submit_dtmf`); None ignores keypad digits.
+        self.dtmf_timeout_secs = dtmf_timeout_secs
+        self._keypad: KeypadBuffer | None = None
+        self._keypad_stopped = False
+        self._keypad_ready = asyncio.Semaphore(0)  # admit entries in order once the caller context is ready
         self._turn_audio_playing_until = 0.0
         # Wall-clock cap for one agent turn. ``<= 0`` disables. On expiry the
         # session emits SessionError, speaks ``turn_timeout_fallback`` if no
@@ -2240,6 +2270,8 @@ class VoiceSession:
         # The person's side while the session listens (see ``listen``), and since when (wall clock).
         self._person: PersonListener | None = None
         self._listening_since: float | None = None
+        self._listening_tick = 0.0
+        self._caller_line = LineStart()  # the caller's line being transcribed while listening
         self._listening_ends = False
         self._caller_transcribed: asyncio.Event | None = None
         # A recorded bridge needs capture to run independently of STT from the start of the ring.
@@ -2413,6 +2445,11 @@ class VoiceSession:
         self._event_task: asyncio.Task[None] | None = None
         # The in-flight turn's run, from its first event until the turn ends.
         self._turn_run_context: RunContext | None = None
+        # Where the caller was when each of the latest runs began (see :meth:`superseded`).
+        self._run_marks: dict[str, tuple[float, int]] = {}
+        # The runs among them whose turn was aborted, with the calls that had returned by then.
+        self._aborted_runs: dict[str, frozenset[str]] = {}
+        self._remote_hangups: dict[asyncio.Task, tuple[str, str | None]] = {}
         # A store notify() made before any turn had a run to hang it on; the
         # first turn's run adopts it.
         self._unbound_store: BackgroundTaskStore | None = None
@@ -2501,6 +2538,8 @@ class VoiceSession:
         # Distinct from the in-memory record_audio seam above.
         self._session_id = session_id or uuid7(as_type="hex")
         self._recorder = recorder
+        #: The caller refused to be recorded (:meth:`refuse_recording`).
+        self.recording_refused = False
         #: Wall-clock session start (set when run() begins); transcript offsets
         #: in the recording manifest and session_transcript are relative to it.
         self.started_at: float | None = None
@@ -2547,6 +2586,25 @@ class VoiceSession:
                 # failed reopen — in all cases the recorder is left as it was.
                 recorder.retarget(current.with_name(f"{value}{current.suffix}"))
         self._session_id = value
+
+    async def refuse_recording(self) -> bool:
+        """The caller does not want to be recorded: stop, and delete what was recorded so far.
+
+        True once the file is gone. Nothing is saved when the call ends either: no audio, and no transcript, which
+        travels with it. The call goes on as before, and the logs leave out what is said in it from here on. It
+        cannot be taken back; asked again, or on a call that is not recorded, it is True.
+
+        ``RuntimeError`` when the recording had already been saved, or its file could not be deleted: do not tell
+        the caller it was. Deleting is tried once more when the call ends.
+
+        What the agent's own runs, your tools and the client of the call keep is not touched.
+        """
+        from .recording import refuse
+
+        self._record_audio = False
+        self._input_audio_chunks.clear()
+        self._output_audio_chunks.clear()
+        return refuse(self)
 
     @property
     def transcript(self) -> list[TranscriptEntry]:
@@ -2623,9 +2681,24 @@ class VoiceSession:
         answer = getattr(self.agent, "answer_interaction", None)
         if callable(answer) and interaction_id:
             answer(interaction_id=interaction_id, value=text, run_id=run_id)
+        return await self._start_typed_turn(text)
+
+    async def _start_typed_turn(self, text: str, *, finishes_held: bool = False) -> bool:
+        """``finishes_held``: a sentence the caller left open ("my order number is") is the start of this turn."""
+        with self._as_the_call():
+            return await self._typed_turn(text, finishes_held=finishes_held)
+
+    async def _typed_turn(self, text: str, *, finishes_held: bool) -> bool:
         async with self._user_turn_lock:
             if self._closed:
                 return False
+            if self.listening:
+                # For the person who has the call, as spoken words are. The agent's silent turn goes on.
+                self._add_heard_line("user", text, time.perf_counter())
+                return True
+            segment = ""
+            if finishes_held and self._caller.held_text:
+                text, segment = _join_held(self._caller.held_text, text), self._caller.held_segment
             # Same disarm as a real STT accept — a pending HOLD expiry would
             # otherwise interrupt() this tap and start a turn on leftover speech.
             self._drop_hold()
@@ -2640,8 +2713,47 @@ class VoiceSession:
                 if self._closed:
                     return False
                 self._cancel_turn.clear()
-                await self._begin_user_turn(text, replace_user_entry=False)
+                await self._begin_user_turn(text, replace_user_entry=False, segment=segment)
             return True
+
+    def submit_dtmf(self, digit: str) -> bool:
+        """Take one keypad digit the caller pressed on a phone call (DTMF).
+
+        Digits are collected until the caller pauses for
+        :attr:`dtmf_timeout_secs` or presses ``#``; the entry then starts a
+        caller turn through :meth:`submit_user_text`, as ``"Keypad: 4521#"``.
+        Returns whether the digit was taken. Call on the session's event loop.
+        """
+        if self._closed or self._keypad_stopped or self.dtmf_timeout_secs is None or self.started_at is None:
+            return False
+        if self._keypad is None:
+            self._keypad = KeypadBuffer(self.dtmf_timeout_secs, self._submit_keypad)
+        return self._keypad.feed(digit)
+
+    async def _submit_keypad(self, text: str) -> bool:
+        async with self._keypad_ready:
+            return await self._start_typed_turn(text, finishes_held=True)
+
+    @contextlib.contextmanager
+    def _as_the_call(self) -> Iterator[None]:
+        """A transport calls from outside the call. What is logged and started there is the call's all the same: a
+        caller who refused the recording is not quoted."""
+        token = _current_voice_session.set(self)
+        try:
+            yield
+        finally:
+            _current_voice_session.reset(token)
+
+    def _caller_typing(self) -> bool:
+        """The caller is in the middle of a keypad entry, which counts as speaking: nothing talks over it, a held
+        sentence waits for it, and the line stays up."""
+        return self._keypad is not None and self._keypad.active
+
+    async def _stop_keypad(self) -> None:
+        self._keypad_stopped = True
+        if self._keypad is not None:
+            await self._keypad.aclose()
+            self._keypad = None
 
     async def notify(
         self,
@@ -2746,6 +2858,13 @@ class VoiceSession:
         self._hangup_committed = False
         self._block_hangup_filler()
         self._listening_since = time.time()
+        # Both speakers share one high-resolution clock. The wall clock can tick slower than their replies.
+        self._listening_tick = time.perf_counter()
+        # Carry only an unfinished caption. Preserve its age for the stale-partial check.
+        caller = self._caller
+        if caller.pending_partial and caller.partial_at > max(caller.arrived_at, caller.empty_at):
+            age = max(0.0, time.monotonic() - caller.partial_at)
+            self._caller_line.note_words(caller.partial_text, self._listening_tick - age)
         if self.started_at is not None:
             from_ms = round((self._listening_since - self.started_at) * 1000)
             self.recording_meta = {**(self.recording_meta or {}), "operator_from_ms": from_ms}
@@ -2764,14 +2883,29 @@ class VoiceSession:
             config=self.audio_input.model_copy(deep=True),
             stt=stt,
             on_audio=self._record_person,
-            on_text=lambda text: self._transcript.append(TranscriptEntry(role="operator", text=text)),
+            on_text=lambda text, said_at: self._add_heard_line("operator", text, said_at),
             on_usage=self._event_queue.put_nowait,
         )
-        self._person.start()
+        with self._as_the_call():
+            self._person.start()
         self._caller_transcribed = asyncio.Event()
         self._start_mic_feed().release_backpressure()
         self._watch_for_event_turns()
         logger.info("voice_listening", transcribed=stt is not None)
+
+    def _add_heard_line(self, role: Literal["user", "operator"], text: str, said_at: float) -> None:
+        """A line of the conversation listened to, dated and placed by when it was said.
+
+        Each side has its own transcriber, so an answer can arrive before the question it answers.
+        """
+        elapsed = max(0.0, said_at - self._listening_tick)
+        entry = TranscriptEntry(role=role, text=text, timestamp=(self._listening_since or 0.0) + elapsed)
+        at = len(self._transcript)
+        while (
+            at and (last := self._transcript[at - 1]).role in ("user", "operator") and last.timestamp > entry.timestamp
+        ):
+            at -= 1
+        self._transcript.insert(at, entry)
 
     def _record_person(self, chunk: bytes) -> None:
         if self._recorder is not None:
@@ -3152,6 +3286,8 @@ class VoiceSession:
         retract: it is the caller answering the farewell, not taking it back.
         "Wait" and any other request still are.
         """
+        if self._caller_typing():
+            return True
         text = self._hangup_intrusion_text(commit_at)
         if text is None:
             return False
@@ -3180,7 +3316,12 @@ class VoiceSession:
         """
         if self._closed or self.listening or self._hangup_farewell_text:
             return
-        phrase = _hangup_farewell_phrase(self._own_line_language())
+        language = resolve_reply_language(None, self._own_line_language())
+        if not language:
+            # The transcriber has reported none: the caller said a word or two at a time, or only used the keypad.
+            said = " ".join(entry.text for entry in self._transcript[-8:] if entry.role == "assistant")
+            language = written_language(said)
+        phrase = _hangup_farewell_phrase(language)
         self._hangup_farewell_text = phrase
         self._turn_assistant_text = f"{self._turn_assistant_text} {phrase}".strip()
         logger.info("hangup_farewell", phrase=phrase)
@@ -3202,6 +3343,24 @@ class VoiceSession:
         task = self._turn_filler_task
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
+
+    async def _commit_hangup_for_run(self, run_id: str, call_id: str | None) -> bool:
+        """A remote farewell runs outside the turn task. Remember which call asked for it."""
+        task = asyncio.current_task()
+        assert task is not None
+        self._remote_hangups[task] = run_id, call_id
+        try:
+            return await self.commit_hangup()
+        finally:
+            del self._remote_hangups[task]
+
+    def _abort_turn_hangups(self, reply: Reply) -> None:
+        if (ctx := self._turn_run_context) is None:
+            return
+        self._aborted_runs[ctx.id] = frozenset(reply.returned_calls)  # Also for a request still on its way.
+        for task, (run_id, call_id) in self._remote_hangups.items():
+            if run_id == ctx.id and self.superseded(run_id, call_id):
+                task.cancel()
 
     async def commit_hangup(self) -> bool:
         """Perform the hangup only if the caller stays quiet through the grace window.
@@ -3233,7 +3392,8 @@ class VoiceSession:
         # The model decides to call this. Thanks, "vamos", and a new question
         # are not a goodbye, even when the transcript is wrong. A clear goodbye
         # still proceeds. An empty turn (tests, no caller text yet) is unchanged.
-        caller = (self._active_turn_user_text or "").strip()
+        # Only the agent knows what the keys mean. Still check any speech deferred alongside them.
+        caller = KEYPAD_ENTRY.sub("", self._active_turn_user_text or "").strip()
         asked = self._line_before_caller()
         if caller and not _caller_ends_call(caller, asked):
             answered = _farewell_phrase_answers(caller, asked)
@@ -3421,7 +3581,7 @@ class VoiceSession:
         return self._caller.held_text is not None or self._commits_in_flight > 0
 
     def _end_call_busy(self, commit_at: float) -> bool:
-        if self._end_call_output_busy():
+        if self._end_call_output_busy() or self._caller_typing():
             return True
         now = time.monotonic()
         partial = (self._caller.partial_text or "").strip()
@@ -3503,8 +3663,8 @@ class VoiceSession:
         return " ".join(part for part in parts if part)
 
     def _hangup_grace_transcript(self, commit_at: float, *, since: float) -> bool:
-        """A commit or non-echo partial after ``since``. Not a phrase list."""
-        if self._caller.settled_at > commit_at:
+        """A commit, a keypad entry or a non-echo partial after ``since``. Not a phrase list."""
+        if self._caller.settled_at > commit_at or self._caller_typing():
             return True
         anchor = max(commit_at, self._caller.arrived_at, since)
         text = self._caller.partial_text.strip()
@@ -3719,6 +3879,8 @@ class VoiceSession:
         for provider in (self.stt, self.tts):
             if add_listener := getattr(provider, "add_usage_listener", None):
                 add_listener(self._event_queue.put_nowait)
+        # The tasks a provider starts here belong to this call, also when a transport prepares it before ``run()``.
+        token = _current_voice_session.set(self)
         try:
             await self.stt.connect(self.audio_input)
             await self.tts.connect(self.audio_output)
@@ -3727,6 +3889,8 @@ class VoiceSession:
             # coming to close it.
             await self._close_prepared_adapters()
             raise
+        finally:
+            _current_voice_session.reset(token)
         self._prepared = True
 
     async def set_language(self, language: str | None) -> bool:
@@ -4196,6 +4360,7 @@ class VoiceSession:
             # runnable.py reuse this context.
             await self._seed_call_context()
             self._session_context = contextvars.copy_context()
+            self._keypad_ready.release()
             seed = self._seed_run_context()
             if seed is not None and seed.parent_id is not None and self._scheduler.head is None:
                 # Where turn one chains: another channel's turn admitted before it re-chains onto it.
@@ -4229,6 +4394,9 @@ class VoiceSession:
                 for task in background:
                     if not task.done():
                         task.cancel()
+                # The consumer can abandon run() without close(). Stop even a queued
+                # '#' before yielding to the reader tasks.
+                await self._stop_keypad()
                 await asyncio.gather(*background, return_exceptions=True)
                 self._mic_reader = None
 
@@ -4415,6 +4583,10 @@ class VoiceSession:
         """Gracefully shut down the session."""
         if self._closed:
             return
+        with self._as_the_call():
+            await self._shut_down()
+
+    async def _shut_down(self) -> None:
         # A HOLD during a protected window lives with the caller, outside
         # the deferred buffer. Merge it the same way a later commit would
         # (refinement replaces, a new fragment is appended) before the hold
@@ -4427,6 +4599,7 @@ class VoiceSession:
             self._merge_deferred_user_text(held)
         self._closed = True
         self._cancel_hold()
+        await self._stop_keypad()
         # Words captured while barge-in was off must survive a hang-up. The
         # carried turn will not start; the transcript is the record of them.
         self._keep_deferred_transcript()
@@ -5439,8 +5612,8 @@ class VoiceSession:
         try:
             async for event in self.stt.events():
                 if self.listening:
-                    if event.type == "committed" and (text := event.text.strip()):
-                        self._transcript.append(TranscriptEntry(role="user", text=text))
+                    if heard := self._caller_line.read(event):
+                        self._add_heard_line("user", *heard)
                     continue
                 if event.type == "partial" and self._is_clipped_replay(event.text):
                     logger.debug("stt_partial_clipped_replay")
@@ -5954,6 +6127,9 @@ class VoiceSession:
                             timeout_secs=timeout_secs,
                             silence_secs=round(self._silence_since_speech(), 3),
                         )
+                    if self._caller_typing():
+                        remaining = 0.1  # the entry finishes this sentence, and takes it
+                        continue
                     if entity_hold:
                         since_entity_partial = time.monotonic() - self._caller.partial_at
                         partial = self._caller.partial_text
@@ -6018,6 +6194,10 @@ class VoiceSession:
                 # Re-check under the lock: a tap/commit can cancel us after we
                 # woke and before we claim the turn.
                 if self._hold_task is not me or self._closed:
+                    return
+                if self._caller_typing():
+                    # They began while this waited for the lock: the entry finishes the sentence, and takes it.
+                    self._start_hold_timer(0.1)
                     return
                 held, held_segment = self._caller.held_text, self._caller.held_segment
                 self._caller.clear_hold()
@@ -6105,7 +6285,7 @@ class VoiceSession:
             # A bridge handed the caller over, or may have: what is said now is for the person, not the agent.
             if self.listening:
                 # Heard before the handover, settled after it.
-                self._transcript.append(TranscriptEntry(role="user", text=final_text))
+                self._add_heard_line("user", final_text, self._listening_tick)
             logger.info("stt_turn_dropped_handed_over", status=self._handover_status, text_preview=final_text[:80])
             return
         if self._queue_unheard_tail(final_text):
@@ -6924,6 +7104,8 @@ class VoiceSession:
         self._turn_stt_latency = self._pending_stt_latency
         self._pending_stt_latency = None
         self._caller.take(segment)
+        if self._turn_run_context is not None:
+            self._mark_run(self._turn_run_context.id)  # it began before the words it answers were taken
         # The headline clocks start at confirmation, not at the eager start.
         self._turn_eou_at = time.monotonic()
         self._active_turn_user_text = final_text
@@ -7522,6 +7704,23 @@ class VoiceSession:
         context = self._session_context.copy() if self._session_context is not None else None
         return asyncio.create_task(coro, name=name, context=context)
 
+    def take_remote_turn_notice(self) -> Followup | None:
+        """Hold app notifications for a caller turn whose agent runs in another process.
+
+        A local agent drains them while assembling its memory. The media host sends the notice
+        alongside the prompt, calls started(own_turn=False) on the first event and releases it
+        on exit so a request that never reached the agent leaves the notifications pending.
+        """
+        if self._turn_is_event or self._last_run_paused():
+            return None
+        store = self._session_store()
+        if store is None:
+            return None
+        events = store.drain_events(settle=False, where=lambda event: event.source == "app")
+        if not events:
+            return None
+        return Followup(format_session_notice([], events), store, completions=[], events=events)
+
     def _session_store(self, *, create: bool = False) -> BackgroundTaskStore | None:
         """The background store of this call's conversation; made on demand with ``create``."""
         store = None
@@ -7574,12 +7773,34 @@ class VoiceSession:
         ctx = self._session_context.run(get_run_context)
         return ctx if ctx is not None and not ctx._trace else None
 
+    def _mark_run(self, run_id: str) -> None:
+        self._run_marks[run_id] = (self._caller.taken_at, self._interrupt_serial)
+        while len(self._run_marks) > 32:
+            self._aborted_runs.pop(oldest := next(iter(self._run_marks)), None)
+            del self._run_marks[oldest]
+
+    def superseded(self, run_id: str, call_id: str | None = None) -> bool:
+        """The turn of ``run_id`` was aborted, or the caller has moved on since it ran.
+
+        For a request that turn made from another process, which can arrive after it: made here, it would have been
+        cancelled with the turn, or by what the caller said since. False for a run this call does not know (yet).
+
+        ``call_id`` is the call that asks. One that had returned when its turn timed out or failed left a job of its
+        own, which goes on: only the caller supersedes it.
+        """
+        if (mark := self._run_marks.get(run_id)) is None:
+            return False
+        if mark != (self._caller.taken_at, self._interrupt_serial):
+            return True
+        return run_id in self._aborted_runs and call_id not in self._aborted_runs[run_id]
+
     def _on_turn_run_started(self, followup: Followup | None) -> None:
         """The turn's run exists: mark it the call's own, hang the call's store on it, stamp an event turn."""
         ctx = get_run_context()
         if ctx is None or not ctx._trace:
             return
         self._turn_run_context = ctx
+        self._mark_run(ctx.id)
         # Before the run resumes: its session admission check must see it as the call's own.
         self._scheduler.mark_own(ctx)
         self._scheduler.note_run(ctx.id)
@@ -7786,6 +8007,8 @@ class VoiceSession:
             return "audio_playing"
         if self._caller.held_text is not None:
             return "user_holding"
+        if self._caller_typing():
+            return "user_typing"
         now = time.monotonic()
         if self._caller.pending_partial and now - self._caller.partial_at < self.EVENT_TURN_STRANDED_PARTIAL_SECS:
             return "user_speaking"
@@ -7885,7 +8108,7 @@ class VoiceSession:
             # Direct ``_run_turn`` callers (and anything that did not enter
             # through ``run``) still need this session current so the
             # reply-language line and the greeting note are applied.
-            if current_voice_session() is None:
+            if _current_voice_session.get() is None:
                 voice_token = _current_voice_session.set(self)
             if speculative and self._speculative_gate is not None:
                 speculative_token = install_speculative_gate(self._speculative_gate)
@@ -7907,8 +8130,13 @@ class VoiceSession:
             )
             reply.phase = "creating_agent_generator"
             options = await self._reply_options(user_text, followup)
-            await self._stream_reply(reply, options)
-            await self._finish_reply(reply)
+            try:
+                await self._stream_reply(reply, options)
+                await self._finish_reply(reply)
+            finally:
+                # An interruption can end the stream normally. Cut a remote goodbye before any timeout fallback.
+                if not reply.completed:
+                    self._abort_turn_hangups(reply)
         except asyncio.CancelledError:
             logger.debug(
                 "turn_cancelled_error",
@@ -8297,6 +8525,8 @@ class VoiceSession:
 
     def _ends_reply(self, event: OutputEvent, reply: Reply) -> bool:
         """Record a tool result. After a bridge or final goodbye, never pull another model step."""
+        if event.status.code == "success" and event.path != reply.llm_path:
+            reply.returned_calls.add(event.call_id)
         paused = event.status.code == "cancelled" and event.status.reason in _PAUSE_OUTPUT_REASONS
         tool_name = self._note_tool_output(event.path, paused=paused)
         if (
@@ -9089,7 +9319,7 @@ class VoiceSession:
         # through the mic) mid-``_speak``, so suppression must already know
         # the phrase even if we're cancelled halfway through it.
         self._turn_filler_text = f"{self._turn_filler_text} {phrase}".strip()
-        logger.info("filler_speak", phrase=phrase, tool=tool_name, **_trace_debug_fields())
+        logger.info("filler_speak", phrase_preview=phrase, tool=tool_name, **_trace_debug_fields())
         await self._speak(phrase, filler=True)
         if (
             self.listening
@@ -9155,7 +9385,7 @@ class VoiceSession:
             return None
         if getattr(out.output, "stop_reason", None) in ("length", "max_tokens"):
             # A phrase cut at the token cap ("Un", "Un momento,") is worse than silence.
-            logger.info("filler_generation_truncated", text=out.output.collect_text()[:40])
+            logger.info("filler_generation_truncated", text_preview=out.output.collect_text()[:40])
             return None
         return out.output.collect_text().strip().strip('"').strip() or None
 
@@ -9359,7 +9589,7 @@ class VoiceSession:
             return True  # opener still pending (delay_ms / after_user_silence window)
         if self._caller.held_text is not None:
             return True  # a commit is being held for the user to finish
-        if self._caller.pending_partial:
+        if self._caller.pending_partial or self._caller_typing():
             return True  # the user is mid-utterance
         return self.playback.is_playing or self._greeting_pending_bytes() > 0
 
@@ -10093,7 +10323,7 @@ class VoiceSession:
     def _note_caller_utterance(self, text: str, *, grown: bool = False) -> None:
         """The caller said ``text`` and it gets a reply. ``grown``: it is the last utterance, longer."""
         self._note_caller_pace(text)
-        self._learn_call_terms(text)
+        self._learn_call_terms(text.partition(KEYPAD_PREFIX)[0])  # what was typed is not something to listen for
         if self._mic_activity is not None:
             self._utterance_speech_mark = self._mic_activity.speech_secs
         chan = self._backchanneler
@@ -10643,7 +10873,10 @@ class VoiceSession:
             **_trace_debug_fields(),
         )
 
-        if replace_last and self._transcript and self._transcript[-1].role == "assistant":
+        last = self._transcript[-1] if self._transcript else None
+        # The goodbye the session said itself is already a line of its own.
+        said_itself = last is not None and bool(last.text) and last.text == self._hangup_farewell_text
+        if last is not None and last.role == "assistant" and (replace_last or said_itself):
             self._transcript.pop()
         if heard_text:
             entry = TranscriptEntry(role="assistant", text=heard_text)
@@ -10803,6 +11036,7 @@ class VoiceSession:
             await self._stop_session_tasks()
 
     async def _stop_session_tasks(self) -> None:
+        await self._stop_keypad()  # Startup can fail before the readers start.
         self._drop_hold()
         self._stop_event_watch()
         self._stop_end_call()
@@ -10856,6 +11090,11 @@ class VoiceSession:
     async def _finalize_recording(self) -> None:
         """Flush the call recording and fire the on_saved hook. Never raises."""
         if self._recorder is None:
+            return
+        if self.recording_refused:
+            from .recording import discard_refused
+
+            discard_refused(self._recorder)
             return
         try:
             from .recording import build_manifest

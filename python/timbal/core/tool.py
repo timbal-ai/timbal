@@ -175,6 +175,19 @@ class Tool(Runnable):
         if self.record_default_request_usage:
             _record_tool_requests(self.name)
 
+    def _proxy_name(self) -> str:
+        """The name the platform knows this tool by.
+
+        ``name`` is the user's to choose (workflow steps are usually renamed), so a tool from ``timbal.tools``,
+        or a subclass of one, goes by the name its framework class declares. Any other tool goes by its own.
+        """
+        for cls in type(self).__mro__:
+            if cls.__module__.startswith("timbal.tools.") and issubclass(cls, Tool):
+                declared = cls.model_fields["name"].default
+                if isinstance(declared, str):
+                    return declared
+        return self.name
+
     def _proxy_params(self, validated_input: dict[str, Any]) -> dict[str, Any]:
         """Allow tools to apply non-secret settings to the arguments sent to the platform proxy."""
         return validated_input
@@ -196,7 +209,7 @@ class Tool(Runnable):
         from ..state import get_run_context
 
         try:
-            return await execute_tool_proxy(self.name, self._proxy_params(validated_input))
+            return await execute_tool_proxy(self._proxy_name(), self._proxy_params(validated_input))
         except ToolProxyUnavailable:
             run_context = get_run_context()
             if run_context is None or run_context.platform_config is None:
@@ -254,7 +267,7 @@ class Tool(Runnable):
             return
 
         try:
-            output = await execute_tool_proxy(self.name, self._proxy_params(validated_input))
+            output = await execute_tool_proxy(self._proxy_name(), self._proxy_params(validated_input))
         except ToolProxyUnavailable:
             if run_context.platform_config is None:
                 # Local run without platform config — fall back to credential error.

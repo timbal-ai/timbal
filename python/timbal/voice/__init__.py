@@ -74,6 +74,7 @@ from .realtime import (
     RealtimeModel,
     RealtimeSession,
 )
+from .remote_session import RemoteVoiceSession
 from .session import VoiceSession, current_voice_session
 from .turn_detection import (
     CommitAction,
@@ -219,6 +220,7 @@ __all__ = [
     "VadEndpointer",
     "VoiceConfig",
     "VoiceEventsConfig",
+    "RemoteVoiceSession",
     "VoiceSession",
     "VoiceSessionEvent",
     "VoiceUsageEvent",

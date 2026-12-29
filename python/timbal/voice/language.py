@@ -63,6 +63,9 @@ _LANGUAGE_NAMES = {
     "zh": "Chinese",
 }
 
+# Values of a transcriber's ``language`` that name none: it detects the caller's itself.
+_DETECTED = frozenset({"auto", "multi"})
+
 _UNSET_REPLY_LANGUAGE = (
     "If your instructions above do not already name a single reply language, reply in the "
     "language of the user's latest substantive message. A substantive message is a complete "
@@ -93,6 +96,34 @@ def normalize_language_tag(code: str | None) -> str | None:
     if not _LANGUAGE_TAG.fullmatch(tag):
         return None
     return tag
+
+
+# Everyday words of the languages the session has a goodbye in, to tell which one a line is written in.
+_EVERYDAY = {
+    "ca": "el la els les de que i en un una per amb és són què com vostè gràcies hola molt més sí adéu bon dia puc pot "
+    "ajudar té seu seva teu teva això ara necessita alguna digui",
+    "de": "der die das den und in ein eine für mit ihr ihre sie ist ich kann danke hallo wie sehr nicht guten tag was "
+    "auf wiederhören ihnen helfen bitte noch etwas haben",
+    "en": "the a an of to and in is are you your can could i for on with how what do need else anything help thank "
+    "thanks hello good please goodbye it have this that",
+    "es": "el la los las de que y en un una por para con es son qué cómo usted gracias hola muy más sí adiós buenos días "
+    "puedo puede ayudarle ayudarte tiene su tu esto ahora necesita algo dígame soy",
+    "fr": "le la les de et en un une pour avec votre vous est je puis peux merci bonjour comment très au revoir aider "
+    "avez besoin que quoi autre chose ce il",
+    "it": "il la i le gli di che e in un una per con suo sua lei è posso grazie ciao come molto più buongiorno aiutarla "
+    "aiutarti ha bisogno altro qualcosa sono arrivederci",
+    "pt": "o a os as de que e em um uma para com seu sua você é posso obrigado obrigada olá como muito mais não bom dia "
+    "ajudar tem precisa alguma algo isso agora adeus sou",
+}
+_EVERYDAY_WORDS = {language: frozenset(words.split()) for language, words in _EVERYDAY.items()}
+
+
+def written_language(text: str) -> str | None:
+    """The language ``text`` is written in, among those of :data:`_EVERYDAY`. ``None`` unless one stands out."""
+    words = re.findall(r"[^\W\d_]+", text.casefold())
+    scores = sorted(((sum(w in known for w in words), language) for language, known in _EVERYDAY_WORDS.items()))
+    (second, _), (best, language) = scores[-2:]
+    return language if best >= 3 and best >= 1.4 * second else None
 
 
 # Language 2–3, optional script of 4 letters, optional region of 2 letters or 3 digits.
@@ -126,13 +157,15 @@ def resolve_reply_language(reply_language: str | None, stt_language: str | None)
     """Tag for the reply instruction. Does not change the STT hint.
 
     Unset ``reply_language`` uses ``stt_language``, which is what
-    ``VoiceConfig.language`` has always done. ``"follow"`` uses the latest
-    substantive message even when ``stt_language`` is set. A tag pins the
-    reply to that tag alone.
+    ``VoiceConfig.language`` has always done, except for ``"multi"`` and
+    ``"auto"``: those have the transcriber detect the language and pin none.
+    ``"follow"`` uses the latest substantive message even when
+    ``stt_language`` is set. A tag pins the reply to that tag alone.
     """
     mode = parse_reply_language(reply_language)
     if mode is None:
-        return normalize_language_tag(stt_language)
+        tag = normalize_language_tag(stt_language)
+        return None if tag in _DETECTED else tag
     if mode == "follow":
         return None
     return mode

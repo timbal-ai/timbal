@@ -46,7 +46,9 @@ def test_a_long_first_sentence_can_start_at_the_comma() -> None:
 
 
 def test_english_agent_pins_english_on_the_same_voice_block() -> None:
-    spec = importlib.util.spec_from_file_location("voice_support_demo_en", ROOT / "examples" / "voice_support_demo_en.py")
+    spec = importlib.util.spec_from_file_location(
+        "voice_support_demo_en", ROOT / "examples" / "voice_support_demo_en.py"
+    )
     assert spec and spec.loader
     en = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(en)
@@ -226,6 +228,18 @@ def test_phone_reply_does_not_repeat_a_question_for_the_tail_of_a_split_turn() -
     assert question == "Could you repeat all nine digits of your phone number?"
     assert demo._phone_reply("678.", question) is None
     assert demo._phone_reply("612 345 678.", question) == demo._phone_reply("My phone number is 612345678")
+
+
+async def test_phone_route_leaves_a_call_the_platform_runs_alone() -> None:
+    from timbal.core.test_model import TestModel
+    from timbal.state import set_run_context
+    from timbal.state.context import RunContext
+    from timbal.types.message import Message
+
+    set_run_context(RunContext(call_control={"url": "https://api.example.com/calls/c1", "token": "t"}))
+    agent = demo._PhoneSupport(name="shop", model=TestModel(responses=["Normal reply."]))
+    output = await agent(prompt=Message.validate("Where is my order?")).collect()
+    assert output.status.code == "success" and output.output.collect_text() == "Normal reply."
 
 
 @pytest.mark.parametrize("case", ["dictation", "pending", "uncommitted", "other"])

@@ -1,4 +1,4 @@
-"""Live cross-provider failover probes using real SDKs and provider endpoints.
+"""Live cross-provider failover probes using the HTTP transport and real provider endpoints.
 
 Run with keys in .env (loaded by conftest with override=True):
     uv run pytest python/tests/core/test_fallback_model_integration.py -m integration -v
@@ -41,7 +41,7 @@ async def test_live_cross_provider_auth_fallback(chain, key_scope, monkeypatch):
     if not os.getenv(backup_env):
         pytest.skip(f"Requires {backup_env} in the environment or .env")
 
-    # SDK clients belong to this test's event loop and are closed afterward.
+    # Clients belong to this test's event loop and are closed afterward.
     monkeypatch.setattr(clients, "_CLIENT_CACHE", {})
     invalid_key = "invalid-fallback-test-key"
     failures = []
@@ -75,12 +75,14 @@ async def test_live_cross_provider_auth_fallback(chain, key_scope, monkeypatch):
         assert result.status.code == "success"
         assert "ok" in result.output.collect_text().lower()
         assert len(failures) == len(chain) - 1
-        # Google reports invalid API keys as 400; other providers use 401/403.
+        # Providers report invalid credentials as 400, 401 or 403.
         # Connection errors or invalid model names must not masquerade as auth probes.
         for exc in failures:
             assert getattr(exc, "status_code", None) in (400, 401, 403), type(exc).__name__
-            assert any(word in str(exc).lower() for word in ("key", "auth", "credential")), str(exc)
-        assert [key[3] for key in clients._CLIENT_CACHE] == list(chain)
+            # The transport keeps the provider's JSON or plain-text reason on the response.
+            reason = exc.response.text.lower()
+            assert any(word in reason for word in ("key", "auth", "credential")), type(exc).__name__
+        assert [client.http.headers["x-provider"] for client in clients._CLIENT_CACHE.values()] == list(chain)
     finally:
         for client in clients._CLIENT_CACHE.values():
             await client.close()

@@ -171,6 +171,11 @@ Pruning runs off the hot path and never fails a run.
 
 Files in a user message reach the model in one of two ways. Images, PDFs and audio are sent natively. Everything else (plain text, JSON, CSV, logs, code, HAR captures, and `.xlsx`/`.docx` after text extraction) is pasted into the prompt whole. One large upload can overflow the context window, and because the message stays in memory, every later turn of that conversation fails the same way.
 
+If a file from a previous turn is missing (HTTP 404 or 410, or a deleted local file), the model sees
+a short notice in its place. The original reference stays in memory so the next turn can try again.
+This works with or without `attachment_limit`. Errors loading a new attachment, permission failures
+and temporary network errors still stop the request.
+
 `attachment_limit` bounds those pasted attachments with the same `ToolResultLimit` config:
 
 ```python

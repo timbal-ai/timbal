@@ -88,6 +88,7 @@ import structlog
 from ..state.background import ANNOUNCE_POLICIES, MAX_SESSION_EVENT_CHARS
 from ..voice.config import VoiceConfig
 from .capacity import acquire_session_slot, max_concurrent_sessions, release_session_slot
+from .session_requests import serve_session_requests
 from .voice import (
     build_voice_session,
     event_to_payloads,
@@ -591,7 +592,7 @@ async def deliver_notify(
     except PermissionError:
         return notify_ack(key, reason="blocked")
     except NotImplementedError:
-        # pipeline="live": the voice model has no event turns (yet).
+        # A session without event turns.
         return notify_ack(key, reason="not_supported")
     except RuntimeError:
         return notify_ack(key, reason="closed")
@@ -1100,16 +1101,24 @@ async def _run_livekit_session(
     def _on_sip_dtmf(dtmf: Any) -> None:
         digit = getattr(dtmf, "digit", "") or ""
         code = getattr(dtmf, "code", None)
-        identity = getattr(getattr(dtmf, "participant", None), "identity", "") or caller_identity or ""
+        sender = getattr(getattr(dtmf, "participant", None), "identity", "")
+        identity = sender or caller_identity or ""
         if not digit:
             return
-        logger.info("voice_livekit_dtmf_received", digit=digit, identity=identity)
+        # Never the key itself: it can be part of a card number or a PIN.
+        logger.info("voice_livekit_dtmf_received", identity=identity)
         payload = dtmf_event_payload(
             digit=str(digit),
             code=int(code) if code is not None else 0,
             identity=identity,
         )
         asyncio.create_task(send_q.put(payload))
+        # The caller's keys are input for the agent (``dtmf_timeout_secs``). A
+        # person bridged into the call is not the caller and cannot type turns.
+        sess = session_holder.get("s")
+        submit = getattr(sess, "submit_dtmf", None)
+        if callable(submit) and sender and sender == caller_identity:
+            submit(str(digit))
 
     room.on("track_subscribed", _on_sub)
     room.on("participant_disconnected", _on_participant_disconnected)
@@ -1216,6 +1225,7 @@ async def _run_livekit_session(
             session.playback = downlink.tracker
         session_holder["s"] = session
         if call_control_holder["c"] is not None:
+            serve_session_requests(room, lambda: session_holder.get("s"), token=call_control_holder["c"].token)
             session.call_control = call_control_holder["c"].outcome_control(outcome_schema)
         if session_aborted.is_set() or session.closed:
             with contextlib.suppress(BaseException):

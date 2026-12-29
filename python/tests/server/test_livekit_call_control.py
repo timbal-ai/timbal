@@ -133,3 +133,13 @@ def test_call_tools_copy_process_wide_agent() -> None:
 
     assert agent.tools == [original_tool]
     assert copied.tools == [original_tool, call_tool]
+
+
+def test_the_calls_token_is_the_dials_or_the_environments(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An agent in another process shows it: the same one a transfer is asked for with.
+    monkeypatch.setenv("TIMBAL_VOICE_CALL_CONTROL_TOKEN", "from-env")
+    call = {"room": object(), "room_name": "r", "caller_identity": "caller"}
+    assert LivekitCallControl(**call, call_control_token="from-dial").token == "from-dial"
+    assert LivekitCallControl(**call).token == "from-env"
+    monkeypatch.delenv("TIMBAL_VOICE_CALL_CONTROL_TOKEN")
+    assert LivekitCallControl(**call).token == ""

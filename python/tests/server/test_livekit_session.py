@@ -273,9 +273,11 @@ class _FakeGuard:
 class _LogRecorder:
     def __init__(self) -> None:
         self.events: list[str] = []
+        self.fields: list[tuple[str, dict[str, object]]] = []
 
     def _rec(self, event: str, **kwargs: object) -> None:
         self.events.append(event)
+        self.fields.append((event, kwargs))
 
     info = warning = error = debug = _rec
 
@@ -636,6 +638,67 @@ class TestSipRuntime:
         task = asyncio.create_task(_run_livekit_session(app))
         await asyncio.wait_for(room.connected.wait(), timeout=1.0)
         assert "sip_dtmf_received" in room.handlers
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def test_the_callers_keypad_digits_reach_the_session(
+        self,
+        driver_env: tuple[_FakeRoom, _FakeGuard, _LogRecorder, object],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Keys the caller presses are input for the agent; a person bridged
+        into the call is not the caller, so their keys are not. No key is
+        logged: it can be part of a card number or a PIN."""
+        room, _guard, log, app = driver_env
+        keys: list[str] = []
+        built = asyncio.Event()
+
+        class _Session:
+            audio_output = SimpleNamespace(sample_rate=16_000)
+            recording_meta: dict | None = None
+            session_id = "s"
+            closed = False
+
+            async def prepare(self) -> None:
+                built.set()
+
+            async def close(self) -> None:
+                pass
+
+            def submit_dtmf(self, digit: str) -> bool:
+                keys.append(digit)
+                return True
+
+            async def run(self, _audio_in: object):
+                await asyncio.Event().wait()
+                yield  # pragma: no cover - never reached
+
+        monkeypatch.setattr(
+            "timbal.server.livekit_session.build_voice_session",
+            lambda *_args, **_kwargs: (_Session(), {}),
+        )
+        fake_rtc = sys.modules["livekit"].rtc
+        monkeypatch.setattr(
+            fake_rtc, "LocalAudioTrack", SimpleNamespace(create_audio_track=lambda *_args: object()), raising=False
+        )
+        monkeypatch.setattr(fake_rtc, "TrackPublishOptions", lambda **_kwargs: _kwargs, raising=False)
+        monkeypatch.setattr(fake_rtc, "TrackSource", SimpleNamespace(SOURCE_MICROPHONE=1), raising=False)
+        task = asyncio.create_task(_run_livekit_session(app))
+        await asyncio.wait_for(room.connected.wait(), timeout=1.0)
+        await asyncio.sleep(0)
+        _subscribe_caller(room, identity="+34111", kind="PARTICIPANT_KIND_SIP")
+        await asyncio.wait_for(built.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+        press = room.handlers["sip_dtmf_received"]
+        press(SimpleNamespace(digit="5", code=5, participant=SimpleNamespace(identity="+34111")))
+        press(SimpleNamespace(digit="9", code=9, participant=SimpleNamespace(identity="+34999")))
+        press(SimpleNamespace(digit="8", code=8, participant=None))
+        press(SimpleNamespace(digit="7", code=7, participant=SimpleNamespace(identity="")))
+        press(SimpleNamespace(digit="#", code=11, participant=SimpleNamespace(identity="+34111")))
+        assert keys == ["5", "#"]
+        logged = [fields for event, fields in log.fields if event == "voice_livekit_dtmf_received"]
+        assert len(logged) == 5 and all(set(fields) == {"identity"} for fields in logged)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task

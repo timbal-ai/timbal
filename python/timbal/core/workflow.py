@@ -390,7 +390,8 @@ class Workflow(Runnable):
                 return
 
             except Exception as e:
-                logger.info(f"Failing {step.name} due to error during evaluation: {e}")
+                # The error can quote the input: left out on a call whose caller refused to be recorded.
+                logger.info(f"Failing {step.name} due to error during evaluation.", error_preview=str(e))
                 status.state = StepState.FAILED
                 status.error = {
                     "type": type(e).__name__,

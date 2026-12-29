@@ -268,6 +268,8 @@ class VadEndpointer:
 
             self._vad = SileroVad()
         await self._vad.start(sample_rate=sample_rate)
+        if hasattr(self._vad, "renewal_speech_threshold"):
+            self._vad.renewal_speech_threshold = self.speech_threshold
         self._started_at = time.monotonic()
         self._started = True
 

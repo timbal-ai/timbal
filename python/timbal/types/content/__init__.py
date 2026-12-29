@@ -40,15 +40,10 @@ def _tool_result_content(
     )
 
 
-def content_factory(value: Any) -> BaseContent:
+def content_factory(value: Any, *, from_history: bool = False) -> BaseContent:
     """Factory method to interpret any python object into a BaseContent object that can be sent to LLMs."""
-    if isinstance(value, BaseContent):
-        return value
-    elif isinstance(value, str):
-        return TextContent(text=value)
-    elif isinstance(value, File):
-        return FileContent(file=value)
-    elif isinstance(value, dict):
+    # Persisted history comes back as dictionaries. Dispatch those directly on replay.
+    if isinstance(value, dict):
         content_type = value.get("type", None)
         if content_type == "custom":
             item = value.get("value")
@@ -67,7 +62,7 @@ def content_factory(value: Any) -> BaseContent:
         elif content_type == "file":
             if "image_generation_call" in value:
                 return HostedImageContent.model_validate(value)
-            return FileContent(file=File(value.get("file")), name=value.get("name"))
+            return FileContent(file=File(value.get("file"), _from_history=from_history), name=value.get("name"))
         elif content_type == "tool_use":
             return ToolUseContent(
                 id=value.get("id"), 
@@ -85,5 +80,11 @@ def content_factory(value: Any) -> BaseContent:
                 offload_handle=value.get("offload_handle"),
                 delivered=value.get("delivered"),
             )
+    elif isinstance(value, BaseContent):
+        return value
+    elif isinstance(value, str):
+        return TextContent(text=value)
+    elif isinstance(value, File):
+        return FileContent(file=value)
     # By default try to convert whatever python object we have into a string.
     return TextContent(text=str(value))

@@ -77,6 +77,7 @@ from . import approval
 from .approval import _approval_id_for as _approval_id_for
 from .run_lifecycle import Invocation, inherit_answers
 from .speculative_gate import _GATE as _SPECULATIVE_GATE
+from .voice_context import recording_refused
 
 
 def _get_logger():
@@ -86,6 +87,8 @@ def _get_logger():
 
 
 _stdlib_events_logger = logging.getLogger("timbal.core.runnable")
+# What a run event logs on a call whose caller refused to be recorded: which call, when and how much, not what was said.
+_WORDLESS_EVENT_FIELDS = ("type", "run_id", "parent_run_id", "path", "call_id", "parent_call_id", "t0", "t1", "usage")
 
 
 def _visited(node: Any) -> tuple[str, ...]:
@@ -1890,7 +1893,10 @@ class Runnable(ABC, BaseModel):
     def _log_event(self, event: Event) -> None:
         # Avoid serializing the event when INFO is disabled.
         if event.type in self._log_events and _stdlib_events_logger.isEnabledFor(logging.INFO):
-            _get_logger().info(event.type, **event.model_dump())
+            fields = event.model_dump()
+            if recording_refused():
+                fields = {key: fields[key] for key in _WORDLESS_EVENT_FIELDS if key in fields}
+            _get_logger().info(event.type, **fields)
 
     def _handoff(
         self, control, event, stream, raw, ctx, span, collector

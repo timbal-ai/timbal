@@ -43,8 +43,7 @@ try:
     import numpy as np
 except ImportError as e:  # pragma: no cover — exercised only without the extra
     raise ImportError(
-        "Call recording requires the timbal[voice] extra (av + numpy): "
-        "uv pip install 'timbal[voice]'"
+        "Call recording requires the timbal[voice] extra (av + numpy): uv pip install 'timbal[voice]'"
     ) from e
 
 logger = structlog.get_logger("timbal.voice.recording")
@@ -199,6 +198,11 @@ class CallRecorder:
         return self._bitrate_kbps
 
     @property
+    def saved(self) -> bool:
+        """Closed with its files written: ``on_saved`` has them, or is about to."""
+        return self._result is not None
+
+    @property
     def agent_pending_bytes(self) -> int:
         """Agent PCM queued but not yet drained onto the timeline. With a person on that side, either side's."""
         return len(self._agent_pending) if self._live is None else self._live.waiting_bytes
@@ -340,6 +344,26 @@ class CallRecorder:
 
     # -- Finalization ----------------------------------------------------------
 
+    def discard(self) -> None:
+        """Stop, and delete what was recorded. Again does nothing, or retries a file that could not be deleted.
+
+        ``OSError`` when a file cannot be deleted; nothing more is recorded either way. ``RuntimeError`` once the
+        recording has been saved: whoever ``on_saved`` gave it to has it.
+        """
+        if self.saved:
+            raise RuntimeError("The recording has already been saved.")
+        if not self._closed:
+            self._closed = True
+            self._agent_pending.clear()
+            self._live = None
+            try:
+                self._container.close()
+            except Exception as e:  # noqa: BLE001 - the file goes anyway
+                logger.warning("recording_container_close_failed", error=str(e))
+        manifest = self._path.with_suffix(".json")
+        for path in (self._path, manifest, manifest.with_name(manifest.name + ".tmp")):
+            path.unlink(missing_ok=True)
+
     def close(self, manifest: dict[str, Any] | None = None) -> RecordingResult | None:
         """Drain, flush, write the manifest. Idempotent; returns None on failure.
 
@@ -427,9 +451,7 @@ class CallRecorder:
             if self._layout == "mixed":
                 planes = np.clip(mic_arr + agent_arr, -32768, 32767).astype(np.int16)[np.newaxis, :]
             else:
-                planes = np.stack(
-                    [mic_arr.astype(np.int16), agent_arr.astype(np.int16)]
-                )
+                planes = np.stack([mic_arr.astype(np.int16), agent_arr.astype(np.int16)])
             frame = av.AudioFrame.from_ndarray(planes, format="s16p", layout=self._channel_layout)
             frame.sample_rate = self._sample_rate
             frame.time_base = fractions.Fraction(1, self._sample_rate)
@@ -455,6 +477,31 @@ class CallRecorder:
                 self._container.mux(pkt)
         for pkt in self._stream.encode(None):
             self._container.mux(pkt)
+
+
+def refuse(session: Any) -> bool:
+    """``refuse_recording()`` of a :class:`~timbal.voice.VoiceSession` or a ``LiveSession``."""
+    recorder = session._recorder
+    if recorder is not None and recorder.saved:
+        raise RuntimeError("The recording of this call has already been saved.")
+    # First: whatever happens below, nothing more is recorded, saved or logged.
+    session.recording_refused = True
+    if recorder is not None:
+        try:
+            recorder.discard()
+        except OSError as e:
+            logger.error("recording_refused_not_deleted", path=str(recorder.audio_path), error=str(e))
+            raise RuntimeError(f"The recording stopped, but its file could not be deleted: {e}") from e
+    logger.info("recording_refused", session_id=session.session_id, recorded=recorder is not None)
+    return True
+
+
+def discard_refused(recorder: CallRecorder) -> None:
+    """The call of a refused recording is over: delete what could not be deleted then. Never raises."""
+    try:
+        recorder.discard()
+    except Exception as e:  # noqa: BLE001 - the session is closing
+        logger.error("recording_refused_not_deleted", path=str(recorder.audio_path), error=str(e))
 
 
 def build_manifest(

@@ -26,11 +26,15 @@ Two layers:
 import asyncio
 import hashlib
 from typing import Any
+from weakref import WeakKeyDictionary
 
+import httpx
 import structlog
 
+from ..state import get_run_context
 from ..types.content import FileContent, TextContent
 from ..types.content.file import AVAILABLE_ENCODINGS, _extract_docx_content, _extract_xlsx_content
+from ..types.file import File
 from ..types.message import Message
 from .models import get_context_window
 from .tool_result_offload import (
@@ -52,6 +56,7 @@ __all__ = [
     "apply_attachment_limit",
     "attachment_text",
     "bound_unfittable_attachments",
+    "load_attachments",
 ]
 
 ATTACHMENT_OFFLOAD_MARKER = "[Attached file offloaded:"
@@ -163,17 +168,76 @@ def _truncate_stand_in(content: FileContent, text: str, action: Truncate) -> str
     )
 
 
-async def _load(messages: list[Message]) -> None:
-    unloaded = [
-        c.file
-        for m in messages
-        for c in m.content
-        if isinstance(c, FileContent) and object.__getattribute__(c.file, "__fileobj__") is None
-    ]
-    if unloaded:
-        from .llm.clients import _get_file_client
+def track_history_file(ctx: Any, message: Message, file: File) -> None:
+    """Copies of the same historical message share notices without keeping discarded copies alive."""
+    history = ctx.__dict__.get("_history_files")
+    if history is None:
+        history = ctx.__dict__["_history_files"] = WeakKeyDictionary()
+    history.setdefault(message, {}).setdefault(file, None)
 
-        await asyncio.gather(*(f.load(client=_get_file_client()) for f in unloaded))
+
+def copy_history_files(source: Message, target: Message) -> None:
+    """Only compaction copies inherit the original message's file checks."""
+    ctx = get_run_context()
+    if ctx and (history := ctx.__dict__.get("_history_files")) and (files := history.get(source)):
+        history[target] = files
+
+
+async def load_attachments(messages: list[Message]) -> list[Message]:
+    """Load concurrently. Replace missing history only in the model request, once per turn."""
+    pending = [
+        (msg, part.file)
+        for msg in messages
+        for part in msg.content
+        if isinstance(part, FileContent) and object.__getattribute__(part.file, "__fileobj__") is None
+    ]
+    if not pending:
+        return messages
+
+    from .llm.clients import _get_file_client
+
+    ctx = get_run_context()
+    history = ctx.__dict__.get("_history_files") if ctx else None
+    client = _get_file_client()
+    if not history:
+        await asyncio.gather(*(file.load(client=client) for _, file in pending))
+        return messages
+
+    async def load(message: Message, file: File) -> TextContent | None:
+        files = history.get(message)
+        if not files or file not in files:
+            await file.load(client=client)
+            return None
+        if files[file] is not None:
+            return files[file]  # Already missing on a previous step of this turn.
+        try:
+            await file.load(client=client)
+            return None
+        except FileNotFoundError:
+            if file.__source_scheme__ != "local_path":
+                raise
+        except httpx.HTTPStatusError as exc:
+            # An unsuccessful signature refresh can be chained to the download error.
+            if exc.response.status_code not in (404, 410) or exc.__cause__ is not None:
+                raise
+        files[file] = TextContent(text="[An attachment from a previous turn is unavailable.]")
+        return files[file]
+
+    if not any(await asyncio.gather(*(load(msg, file) for msg, file in pending))):
+        return messages
+    out = list(messages)
+    for i, message in enumerate(messages):
+        if not (files := history.get(message)):
+            continue
+        content = None
+        for j, part in enumerate(message.content):
+            if isinstance(part, FileContent) and (notice := files.get(part.file)) is not None:
+                if content is None:
+                    content = list(message.content)
+                content[j] = notice
+        if content is not None:
+            out[i] = _replaced(message, content)
+    return out
 
 
 def _replaced(message: Message, content: list[Any]) -> Message:
@@ -190,7 +254,7 @@ async def apply_attachment_limit(
     """The messages to send: attachments whose text reaches ``limit.threshold`` are replaced
     by a stand-in. ``messages`` and its items are never modified; untouched messages are
     returned as the same objects."""
-    await _load(messages)
+    messages = await load_attachments(messages)
     out = list(messages)
     for i, message in enumerate(messages):
         content: list[Any] = []

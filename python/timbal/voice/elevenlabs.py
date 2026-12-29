@@ -38,6 +38,7 @@ from .providers import (
     TextToSpeech,
     TranscriptEvent,
     TTSStream,
+    _TranscriptQueue,
     reported_language,
 )
 
@@ -238,7 +239,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._stop = asyncio.Event()
         self._flusher: asyncio.Task[None] | None = None
         self._receiver: asyncio.Task[None] | None = None
-        self._queue: asyncio.Queue[TranscriptEvent | None] = asyncio.Queue()
+        self._queue = _TranscriptQueue()
         self._input_config: AudioInputConfig | None = None
         # Text of a ``committed_transcript`` whose timestamped twin has not
         # arrived yet. See ``_receive_loop``.
@@ -508,6 +509,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
                     self._untimed_commit = None if is_twin else (text or None)
                     self._turn_committed()
                     if not text:
+                        self._queue.after_empty = True
                         self._empty_answer_at = time.monotonic()  # nothing to pass on, but a request is answered
                     if text and not is_twin:
                         self._remember_commit(text)
@@ -524,7 +526,9 @@ class ElevenLabsRealtimeSTT(SpeechToText):
                     language = reported_language(msg.get("language_code"))
                     already_committed, self._untimed_commit = self._untimed_commit, None
                     self._turn_committed()
-                    if text and text != already_committed:
+                    if not text:
+                        self._queue.after_empty = True
+                    elif text != already_committed:
                         self._timed_commit = text
                         self._remember_commit(text)
                         await self._queue.put(TranscriptEvent(type="committed", text=text, language=language))

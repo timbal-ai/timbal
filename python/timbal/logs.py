@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import sys
 import threading
 from typing import Any
@@ -49,6 +50,26 @@ def _event_filter(_: Any, __: str, event_dict: dict[str, Any]) -> dict[str, Any]
     return event_dict
 
 
+#: What a caller typed on the phone keypad (``timbal.voice.dtmf``): it can be a card number or a PIN.
+_KEYPAD_ENTRY = re.compile(r"(?<=Keypad: )[0-9A-D*#]+")
+
+
+def _refused_words_filter(_: Any, __: str, event_dict: dict[str, Any]) -> dict[str, Any]:
+    """Leave out what is said on a call whose caller refused to be recorded (``refuse_recording()``), and on any
+    call the keys a caller typed."""
+    previews = [key for key in event_dict if key.endswith("_preview")]
+    if previews:
+        from .core.voice_context import recording_refused
+
+        refused = recording_refused()
+        for key in previews:
+            if refused:
+                del event_dict[key]
+            elif isinstance(event_dict[key], str) and "Keypad: " in event_dict[key]:
+                event_dict[key] = _KEYPAD_ENTRY.sub("…", event_dict[key])
+    return event_dict
+
+
 def setup_logging() -> None:
     """Configures the logging system using `structlog`.
 
@@ -79,6 +100,7 @@ def _setup_logging() -> None:
         structlog.processors.StackInfoRenderer(),
         structlog.processors.TimeStamper(fmt="iso"),
         _event_filter,  # Filter suppressed events
+        _refused_words_filter,
     ]
 
     if dev_logs:

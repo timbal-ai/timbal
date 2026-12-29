@@ -1,5 +1,9 @@
 import os
+from dataclasses import replace
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pytest
 from timbal import Agent
@@ -49,97 +53,77 @@ def _assert_agent_answer(res: OutputEvent, expected: str) -> None:
         # ? Add more tests for other models.
     ]
 )
-def model(request):
+def model(request, monkeypatch):
     model_name = request.param
     if not _llm_credentials_available(model_name):
         env_key = _provider_api_key_env(model_name) or "provider API key"
         pytest.skip(f"{env_key} not set and no platform credentials available for {model_name}")
-    if model_name.startswith("openai"):
-        if model_name.endswith("-responses"):
-            # Responses API is now the default, so remove any disable flag
-            os.environ.pop("TIMBAL_DISABLE_OPENAI_RESPONSES_API", None)
-            return model_name.replace("-responses", "")
-        else:
-            # Disable responses API for non-responses tests
-            os.environ["TIMBAL_DISABLE_OPENAI_RESPONSES_API"] = "true"
+    if model_name.startswith("openai/"):
+        from timbal.core.llm import router
+
+        # The router reads its API and proxy path at import time.
+        responses = model_name.endswith("-responses")
+        monkeypatch.setattr(router, "TIMBAL_OPENAI_API", "responses" if responses else "chat_completions")
+        proxy = "openai-responses" if responses else "openai-completions"
+        monkeypatch.setitem(router._PROVIDERS, "openai", replace(router._PROVIDERS["openai"], proxy_name=proxy))
+        return model_name.removesuffix("-responses")
     return model_name
 
 
-@pytest.fixture(
-    params=[
-        Path(__file__).parent.parent / "fixtures" / "test.png",
-        "https://content.timbal.ai/tests/test.png",
-    ]
-)
-def png(request):
-    return request.param
+@pytest.fixture(scope="module", params=["path", "url"])
+def source(request):
+    """Send the same checked-in files as local paths and HTTP downloads."""
+    root = Path(__file__).parent.parent / "fixtures"
+    if request.param == "path":
+        yield root.joinpath
+        return
+
+    handler = partial(SimpleHTTPRequestHandler, directory=str(root))
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield lambda name: f"http://127.0.0.1:{server.server_port}/{name}"
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 @pytest.mark.asyncio
-async def test_png(model, png) -> None:
+async def test_png(model, source) -> None:
     agent = Agent(name="agent", model=model, max_tokens=10000)
 
-    prompt = [File.validate(png), "What's Bob's score?"]
+    prompt = [File.validate(source("test.png")), "What's Bob's score?"]
 
     res = await agent(prompt=prompt).collect()
     _assert_agent_answer(res, "87")
 
 
-@pytest.fixture(
-    params=[
-        Path(__file__).parent.parent / "fixtures" / "test.pdf",
-        "https://content.timbal.ai/tests/test.pdf",
-    ]
-)
-def pdf(request):
-    return request.param
-
-
 @pytest.mark.asyncio
-async def test_pdf(model, pdf) -> None:
+async def test_pdf(model, source) -> None:
     agent = Agent(name="agent", model=model, max_tokens=10000)
 
-    prompt = [File.validate(pdf), "What's Bob's score?"]
+    prompt = [File.validate(source("test.pdf")), "What's Bob's score?"]
 
     res = await agent(prompt=prompt).collect()
     _assert_agent_answer(res, "87.2")
 
 
-@pytest.fixture(
-    params=[
-        Path(__file__).parent.parent / "fixtures" / "test.md",
-        "https://content.timbal.ai/tests/test.md",
-    ]
-)
-def md(request):
-    return request.param
-
-
 @pytest.mark.asyncio
-async def test_md(model, md) -> None:
+async def test_md(model, source) -> None:
     agent = Agent(name="agent", model=model, max_tokens=10000)
 
-    prompt = [File.validate(md), "What's Alice's age?"]
+    prompt = [File.validate(source("test.md")), "What's Alice's age?"]
 
     res = await agent(prompt=prompt).collect()
     _assert_agent_answer(res, "28")
 
 
-@pytest.fixture(
-    params=[
-        Path(__file__).parent.parent / "fixtures" / "test.csv",
-        "https://content.timbal.ai/tests/test.csv",
-    ]
-)
-def csv(request):
-    return request.param
-
-
 @pytest.mark.asyncio
-async def test_csv(model, csv) -> None:
+async def test_csv(model, source) -> None:
     agent = Agent(name="agent", model=model, max_tokens=10000)
 
-    prompt = [File.validate(csv), "What's Bob's full name?"]
+    prompt = [File.validate(source("test.csv")), "What's Bob's full name?"]
 
     res = await agent(prompt=prompt).collect()
     assert res.status.code == "success", res.error
@@ -147,21 +131,11 @@ async def test_csv(model, csv) -> None:
     assert "bob johnson" in res.output.content[0].text.lower()
 
 
-@pytest.fixture(
-    params=[
-        Path(__file__).parent.parent / "fixtures" / "test.tsv",
-        "https://content.timbal.ai/tests/test.tsv",
-    ]
-)
-def tsv(request):
-    return request.param
-
-
 @pytest.mark.asyncio
-async def test_tsv(model, tsv) -> None:
+async def test_tsv(model, source) -> None:
     agent = Agent(name="agent", model=model, max_tokens=10000)
 
-    prompt = [File.validate(tsv), "What's Bob's full name?"]
+    prompt = [File.validate(source("test.tsv")), "What's Bob's full name?"]
 
     res = await agent(prompt=prompt).collect()
     assert res.status.code == "success", res.error
@@ -169,41 +143,21 @@ async def test_tsv(model, tsv) -> None:
     assert "bob johnson" in res.output.content[0].text.lower()
 
 
-@pytest.fixture(
-    params=[
-        Path(__file__).parent.parent / "fixtures" / "test.jsonl",
-        "https://content.timbal.ai/tests/test.jsonl",
-    ]
-)
-def jsonl(request):
-    return request.param
-
-
 @pytest.mark.asyncio
-async def test_jsonl(model, jsonl) -> None:
+async def test_jsonl(model, source) -> None:
     agent = Agent(name="agent", model=model, max_tokens=10000)
 
-    prompt = [File.validate(jsonl), "What's Alice's score?"]
+    prompt = [File.validate(source("test.jsonl")), "What's Alice's score?"]
 
     res = await agent(prompt=prompt).collect()
     _assert_agent_answer(res, "95.5")
 
 
-@pytest.fixture(
-    params=[
-        Path(__file__).parent.parent / "fixtures" / "test.json",
-        "https://content.timbal.ai/tests/test.json",
-    ]
-)
-def json(request):
-    return request.param
-
-
 @pytest.mark.asyncio
-async def test_json(model, json) -> None:
+async def test_json(model, source) -> None:
     agent = Agent(name="agent", model=model, max_tokens=10000)
 
-    prompt = [File.validate(json), "Is Bob still active?"]
+    prompt = [File.validate(source("test.json")), "Is Bob still active?"]
 
     res = await agent(prompt=prompt).collect()
     assert res.status.code == "success", res.error
@@ -211,41 +165,21 @@ async def test_json(model, json) -> None:
     assert "no" in res.output.content[0].text.lower()
 
 
-@pytest.fixture(
-    params=[
-        Path(__file__).parent.parent / "fixtures" / "test.xlsx",
-        "https://content.timbal.ai/tests/test.xlsx",
-    ]
-)
-def xlsx(request):
-    return request.param
-
-
 @pytest.mark.asyncio
-async def test_xlsx(model, xlsx) -> None:
+async def test_xlsx(model, source) -> None:
     agent = Agent(name="agent", model=model, max_tokens=10000)
 
-    prompt = [File.validate(xlsx), "What's Alice's score?"]
+    prompt = [File.validate(source("test.xlsx")), "What's Alice's score?"]
 
     res = await agent(prompt=prompt).collect()
     _assert_agent_answer(res, "95.5")
 
 
-@pytest.fixture(
-    params=[
-        Path(__file__).parent.parent / "fixtures" / "test.docx",
-        "https://content.timbal.ai/tests/test.docx",
-    ]
-)
-def docx(request):
-    return request.param
-
-
 @pytest.mark.asyncio
-async def test_docx(model, docx) -> None:
+async def test_docx(model, source) -> None:
     agent = Agent(name="agent", model=model, max_tokens=10000)
 
-    prompt = [File.validate(docx), "What's Bob's full name?"]
+    prompt = [File.validate(source("test.docx")), "What's Bob's full name?"]
 
     res = await agent(prompt=prompt).collect()
     assert res.status.code == "success", res.error

@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .ambience import validate_ambient_source
 from .audio_tags import DEFAULT_AUDIO_TAGS
+from .dtmf import DEFAULT_DTMF_TIMEOUT_SECS
 
 # Override with ELEVENLABS_VOICE_ID / TIMBAL_VOICE_ID (cloned/custom voices
 # are account-specific).
@@ -1356,6 +1357,12 @@ class VoiceConfig(BaseModel):
     new transcript or audible caller audio, not a list of phrases. One call
     can override it with ``end_call(grace_secs=...)``.
     """
+
+    dtmf_timeout_secs: float | None = Field(default=DEFAULT_DTMF_TIMEOUT_SECS, gt=0, le=10, allow_inf_nan=False)
+    """Keypad digits the caller presses on a phone call reach the agent as one
+    caller turn, ``"Keypad: 4521#"``, once this many seconds pass with no new
+    key, or at once on ``#``. The turn interrupts the agent like speech. None:
+    keypad digits are not passed to the agent. Server-side only."""
 
     turn_timeout_secs: float | None = None
     """None → ``VoiceSession`` default."""

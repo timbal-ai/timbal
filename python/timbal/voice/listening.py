@@ -14,12 +14,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterable, Callable
+from time import perf_counter
 from typing import Any
 
 import structlog
 
 from ..state.background import MAX_SESSION_EVENT_CHARS
-from .providers import AudioInputConfig, SpeechToText
+from .providers import AudioInputConfig, SpeechToText, TranscriptEvent
 
 logger = structlog.get_logger("timbal.voice.listening")
 
@@ -39,6 +40,9 @@ DRAIN_SECS = 0.3
 SETTLE_SECS = 5.0
 #: Closing the person's transcriber.
 _CLOSE_SECS = 3.0
+
+#: Silence after which a different first word signals a new line, even if only the final arrives.
+_STALE_PARTIAL_SECS = 3.0
 
 
 class StreamStart(bytes):
@@ -155,6 +159,45 @@ class TranscriberFeed:
             self.release_backpressure()
 
 
+def _first_word(text: str) -> str:
+    return text.split(maxsplit=1)[0].strip(".,;:!?¡¿…\"'").casefold()
+
+
+class LineStart:
+    """When the line a transcriber is working on began to be said.
+
+    A transcriber passes a line on once it is sure that it is over, seconds after its first word when the speaker
+    pauses. Its partials come while the words are being said, so the first one tells when that was.
+    """
+
+    def __init__(self) -> None:
+        self._at = self._heard_at = 0.0
+        self._partial = ""
+
+    def note_words(self, text: str, at: float) -> None:
+        # A partial that never became a line (a noise taken for a word) must not date the next one.
+        if not self._partial or (
+            at - self._heard_at > _STALE_PARTIAL_SECS and _first_word(text) != _first_word(self._partial)
+        ):
+            self._at = at
+        self._heard_at, self._partial = at, text
+
+    def read(self, event: TranscriptEvent) -> tuple[str, float] | None:
+        """Return the line and its perf_counter start. Even an empty final ends the previous partial."""
+        if event.type not in ("partial", "committed"):
+            return None
+        if getattr(event, "_after_empty", False):
+            self._partial = ""
+        text = event.text.strip()
+        if text:
+            self.note_words(text, perf_counter())
+        if event.type == "committed":
+            self._partial = ""
+            if text:
+                return text, self._at
+        return None
+
+
 class PersonListener:
     """One person's audio: to the recording as it arrives, and through a transcriber to ``on_text``.
 
@@ -168,7 +211,7 @@ class PersonListener:
         config: AudioInputConfig,
         stt: SpeechToText | None,
         on_audio: Callable[[bytes], None],
-        on_text: Callable[[str], None],
+        on_text: Callable[[str, float], None],
         on_usage: Callable[[Any], None] | None = None,
     ) -> None:
         self._audio = audio
@@ -243,9 +286,10 @@ class PersonListener:
                 stt.remove_usage_listener(self._on_usage)
 
     async def _read(self, stt: SpeechToText) -> None:
+        line = LineStart()
         async for event in stt.events():
-            if event.type == "committed" and (text := event.text.strip()):
-                self._on_text(text)
+            if heard := line.read(event):
+                self._on_text(*heard)
 
 
 def ended_note(*, ended_by: str | None, talked_secs: float, said: list[tuple[str, str]]) -> str:
