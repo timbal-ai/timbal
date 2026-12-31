@@ -13,7 +13,7 @@ native tool can't apply the domain filters (OpenAI's ``gpt-4.1-mini`` and
 ``openai_responses_schema_for``.
 
 When ``provider`` is set to ``"tavily"``, ``"scraperapi"``, ``"cala"``,
-``"firecrawl"``, or ``"google"``,
+``"firecrawl"``, ``"google"``, or ``"keenable"``,
 WebSearch becomes a fully executable function-calling tool that works with
 **every** LLM provider (Anthropic, OpenAI, Gemini, Groq, Cerebras, …).
 
@@ -22,7 +22,8 @@ tool (and ``cx`` for Google), then ``Integration("web_search")`` when the org
 stores a bundled web-search credential (Google: expect ``api_key`` + ``cx`` in
 that payload), then the provider-specific environment variable (``TAVILY_API_KEY``,
 ``SCRAPERAPI_KEY``, ``CALA_API_KEY``, ``FIRECRAWL_API_KEY``,
-``GOOGLE_CUSTOM_SEARCH_API_KEY`` + ``GOOGLE_CSE_CX``).
+``GOOGLE_CUSTOM_SEARCH_API_KEY`` + ``GOOGLE_CSE_CX``,
+``KEENABLE_API_KEY``).
 
 For ``provider="google"`` (Custom Search JSON API), at most 10 results are
 returned per request; pass ``start`` to paginate for more.
@@ -323,6 +324,59 @@ def _make_google_handler(
     return web_search
 
 
+_KEENABLE_SEARCH_URL = "https://api.keenable.ai/v1/search"
+
+
+def _make_keenable_handler(
+    *,
+    integration=None,
+    api_key=None,
+    blocked_domains=None,
+    fixed_max_results=None,
+):
+    """Return an async handler that searches via the Keenable Search API."""
+
+    async def web_search(
+        query: str = Field(..., description="Search query"),
+        max_results: int = Field(10, description="Maximum number of results to return"),
+        site: str | None = Field(None, description="Restrict results to one site (e.g. 'arxiv.org')"),
+        published_after: str | None = Field(None, description="Only pages published after this date (YYYY-MM-DD)"),
+        published_before: str | None = Field(None, description="Only pages published before this date (YYYY-MM-DD)"),
+    ) -> dict:
+        resolved_key = await resolve_api_key(
+            env_var="KEENABLE_API_KEY",
+            provider_name="Keenable",
+            integration=integration,
+            api_key=api_key,
+        )
+        import httpx
+
+        payload: dict[str, Any] = {
+            "query": query,
+            "max_results": fixed_max_results if fixed_max_results is not None else max_results,
+        }
+        if site:
+            payload["site"] = site
+        if published_after:
+            payload["published_after"] = published_after
+        if published_before:
+            payload["published_before"] = published_before
+        if blocked_domains:
+            payload["exclude_domains"] = blocked_domains
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+            response = await client.post(
+                _KEENABLE_SEARCH_URL,
+                headers={"X-API-Key": resolved_key, "Content-Type": "application/json"},
+                json=payload,
+                timeout=httpx.Timeout(30.0, read=None),
+            )
+            response.raise_for_status()
+            return response.json()
+
+    return web_search
+
+
 _PLATFORM_SEARCH_TOOL = "firecrawl_search"
 
 # Native search rejects these filter shapes with a 400: the OpenAI minis take no
@@ -413,7 +467,7 @@ class WebSearch(Tool):
     description: str | None = "Search the web for current information."
 
     # --- provider selection ---
-    provider: Literal["tavily", "scraperapi", "cala", "firecrawl", "google"] | None = None
+    provider: Literal["tavily", "scraperapi", "cala", "firecrawl", "google", "keenable"] | None = None
 
     # --- credential fields (used when provider is set) ---
     integration: Annotated[str, Integration("web_search")] | None = None
@@ -469,6 +523,13 @@ class WebSearch(Tool):
                     integration=kwargs.get("integration"),
                     api_key=kwargs.get("api_key"),
                     cx=kwargs.get("cx"),
+                    fixed_max_results=kwargs.get("max_results"),
+                )
+            elif provider == "keenable":
+                kwargs["handler"] = _make_keenable_handler(
+                    integration=kwargs.get("integration"),
+                    api_key=kwargs.get("api_key"),
+                    blocked_domains=kwargs.get("blocked_domains"),
                     fixed_max_results=kwargs.get("max_results"),
                 )
             else:
