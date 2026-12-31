@@ -725,3 +725,64 @@ async def test_native_web_search_without_platform_says_what_to_do():
     with patch("timbal.tools.web_search.execute_tool_proxy", proxy):
         with pytest.raises(ToolProxyUnavailable, match=r"WebSearch\(provider=\.\.\.\)"):
             await WebSearch().handler(query="x", limit=5, tbs=None)
+
+
+@pytest.mark.asyncio
+async def test_web_search_keenable_posts_search_payload(monkeypatch):
+    monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
+
+    mock_response = MagicMock()
+    mock_response.raise_for_status = MagicMock()
+    mock_response.json.return_value = {
+        "results": [{"title": "x", "url": "https://example.com", "snippet": "s"}]
+    }
+
+    mock_client = MagicMock()
+    mock_client.post = AsyncMock(return_value=mock_response)
+
+    with patch("httpx.AsyncClient", return_value=_mock_httpx_context(mock_client)):
+        tool = WebSearch(provider="keenable", api_key=SecretStr("keen-test"), blocked_domains=["example.org"])
+        out = await tool.handler(
+            query="hello", max_results=5, site="example.com", published_after="2026-01-01", published_before=None
+        )
+
+    assert out["results"][0]["snippet"] == "s"
+    assert tool.name == "keenable_web_search"
+    mock_client.post.assert_awaited_once()
+    assert mock_client.post.await_args[0][0] == "https://api.keenable.ai/v1/search"
+    headers = mock_client.post.await_args.kwargs["headers"]
+    assert headers["X-API-Key"] == "keen-test"
+    body = mock_client.post.await_args.kwargs["json"]
+    assert body == {
+        "query": "hello",
+        "max_results": 5,
+        "site": "example.com",
+        "published_after": "2026-01-01",
+        "exclude_domains": ["example.org"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_web_search_keenable_resolves_key_from_env(monkeypatch):
+    monkeypatch.setenv("KEENABLE_API_KEY", "env-keen")
+
+    mock_response = MagicMock()
+    mock_response.raise_for_status = MagicMock()
+    mock_response.json.return_value = {"results": []}
+
+    mock_client = MagicMock()
+    mock_client.post = AsyncMock(return_value=mock_response)
+
+    with patch("httpx.AsyncClient", return_value=_mock_httpx_context(mock_client)):
+        tool = WebSearch(provider="keenable")
+        await tool.handler(query="q", max_results=10, site=None, published_after=None, published_before=None)
+
+    assert mock_client.post.await_args.kwargs["headers"]["X-API-Key"] == "env-keen"
+    assert mock_client.post.await_args.kwargs["json"] == {"query": "q", "max_results": 10}
+
+
+def test_web_search_default_is_unchanged_by_keenable_key(monkeypatch):
+    monkeypatch.setenv("KEENABLE_API_KEY", "env-keen")
+    tool = WebSearch()
+    assert tool.provider is None
+    assert tool.name == "web_search"
