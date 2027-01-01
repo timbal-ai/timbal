@@ -7,6 +7,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -18,7 +19,6 @@ from pydantic import (
     GetJsonSchemaHandler,
     # SerializationInfo,
     ValidationInfo,
-    ValidatorFunctionWrapHandler,
 )
 from pydantic_core import CoreSchema, core_schema
 from uuid_extensions import uuid7
@@ -41,6 +41,22 @@ def _is_local_path(source: str) -> bool:
     return len(source) >= 2 and source[0].isalpha() and source[1] == ":" and (
         len(source) == 2 or source[2] in ("\\", "/")
     )
+
+
+# The built-in ASGI app sets this for implicit conversions from wire data.
+# Explicit File(...) construction remains available to trusted application code.
+_external_file_inputs: ContextVar[bool] = ContextVar("timbal_external_file_inputs", default=False)
+
+
+def _validate_external_file_source(source: Any) -> None:
+    """Only accept non-filesystem sources, before resolving or inspecting a path."""
+    if isinstance(source, str) and not _is_local_path(source):
+        try:
+            if urlparse(source).scheme in {"http", "https", "data"}:
+                return
+        except ValueError:
+            pass  # Keep parser details and user-supplied values out of the error.
+    raise ValueError("Invalid attachment source. Use an HTTP(S) or data URL.")
 
 
 # Hosts serving platform-persisted content. URLs on these hosts are already
@@ -791,13 +807,17 @@ class File(io.IOBase):
     @classmethod
     def validate(
         cls,
-        value: ValidatorFunctionWrapHandler,
-        info: dict | ValidationInfo | None = None,  # noqa: ARG003
+        value: Any,
+        info: dict | ValidationInfo | None = None,
+        *,
+        from_history: bool = False,
     ) -> "File":
         """Pydantic-compat shim. Delegates to File(source, extension=..., name=...)."""
         extension = info.get("extension") if isinstance(info, dict) else None
         name = info.get("name") if isinstance(info, dict) else None
-        return cls(value, extension=extension, name=name)
+        if _external_file_inputs.get() and isinstance(value, str | Path):
+            _validate_external_file_source(value)
+        return cls(value, extension=extension, name=name, _from_history=from_history)
 
     def to_disk(self, path: Path) -> None:
         """Save the file to disk."""
@@ -951,7 +971,7 @@ class File(io.IOBase):
         json_schema = {
             "type": "string",
             "format": "uri",
-            "description": "A file reference which can be a local path, a URL, or a data URL.",
+            "description": "An HTTP(S) or data URL. Local paths are also supported in trusted Python code.",
         }
         return json_schema
 
