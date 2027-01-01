@@ -55,6 +55,7 @@ from .voice import (
     client_call_context,
     client_parent_run_id,
     event_to_payloads,
+    filter_client_voice_config,
 )
 
 logger = structlog.get_logger("timbal.server.rtc")
@@ -281,8 +282,7 @@ async def voice_rtc(request: Request) -> JSONResponse:
     if not isinstance(sdp, str) or body.get("type") != "offer":
         return JSONResponse(status_code=400, content={"error": "Body must carry an SDP offer."})
     config = body.get("config")
-    if not isinstance(config, dict):
-        config = {}
+    config = filter_client_voice_config(config) if isinstance(config, dict) else {}
 
     runnable = request.app.state.runnable
     if not isinstance(runnable, Agent):

@@ -184,7 +184,7 @@ Server-side env and keys (e.g. speech providers, model provider for the agent) a
    Malformed early frames (invalid JSON, an `"audio"` frame with a missing/bad `data` payload) are logged and skipped — they do not end the handshake, so a valid hello sent afterward within the window still applies. If no hello arrives by the deadline, the server continues with **empty** client overrides (defaults still apply).
 3. After that, stream **microphone audio** until the socket is closed.
 
-If the client needs to set `sample_rate` or `language`, the **first** frame should be that JSON text message (unless they are fine with defaults and send binary first).
+In a local playground, if the client needs to set `sample_rate` or `language`, the **first** frame should be that JSON text message (unless they are fine with defaults and send binary first).
 
 ### Audio uplink (client → server)
 
@@ -211,6 +211,14 @@ The server uses these to know exactly what the user *heard* when they barge in, 
 Whether acks were received is reported per turn in `metrics.playback_acks_received`, and interrupted turns carry `metrics.heard_bytes` (PCM bytes actually heard) so estimate-vs-ack drift is measurable from traces.
 
 ### Config overrides
+
+**Deployed sessions use the agent and server settings.** This applies whenever `TIMBAL_PROJECT_ENV_ID` is set to a nonempty value, including hosted staging environments. For self-hosted production, set `TIMBAL_ENVIRONMENT=prod` or `TIMBAL_ENVIRONMENT=production`. Without either marker the server retains the local playground behavior.
+
+WebSocket and WebRTC clients can keep sending their initial config. Deployed servers ignore it, including any client identity or parent thread passed through the development switch. LiveKit filters both the dial config and the caller's data message. Phone signaling can still select `inbound` or `outbound` to choose between server-defined greetings. Server-side SIP tuning and the dial's separately authorized parent thread are preserved.
+
+Before upgrading, move per-call settings such as instructions, greeting, language, pipeline and audio format into the agent's `voice_config` or server defaults. Raw PCM clients must use the configured sample rate. If the site offers several languages, select a server-configured agent for each language. Restart with the updated framework and verify calls in each supported language.
+
+#### Local playground
 
 Optional **first** text frame: a JSON object merged on top of `app.state.voice_config`, which is built at startup from environment defaults and optional `runnable.voice_config` on the loaded agent (`http` lifespan). Server-side `voice_config` (a dict, zero-arg callable, or `timbal.voice.VoiceConfig`) is validated strictly at startup — an unknown key fails server boot instead of being silently ignored.
 
@@ -403,7 +411,7 @@ Routes per provider:
 - Caller audio: μ-law 8kHz → PCM16 → resampled to the session rate (default 16kHz). No client `sample_rate` config applies; the line format is fixed by the carrier.
 - TTS audio: resampled to 8kHz, μ-law encoded, sent as `media` frames batched to ≥20ms (Telnyx's RTP minimum). A `mark` frame carrying the cumulative byte count follows each media frame; its echo is the playback ack, so barge-in truncation (`heard_text`, memory) works exactly like the browser transports.
 - Barge-in sends the provider's `clear` message, dropping their buffered audio immediately. Marks echoed *by* the clear (audio that never played) are ignored.
-- Custom `<Parameter>` values on the stream may override allowlisted session config (`turn_detector`, `stt_provider`, `stt_model`, `tts_model`, `model`, `language`, `voice`) — the webhook's TwiML already forwards `from`/`to`/`call_sid` so recordings are call-addressable.
+- Deployed streams accept only call direction from the voice settings. In local development, custom `<Parameter>` values on the stream may override allowlisted session config (`turn_detector`, `stt_provider`, `stt_model`, `tts_model`, `model`, `language`, `voice`) — the webhook's TwiML already forwards `from`/`to`/`call_sid` so recordings are call-addressable.
 - DTMF frames are logged and otherwise ignored (no keypad actions yet). Outbound calls are not implemented yet either — these routes cover inbound.
 
 Single-session mode applies: a phone call counts as the process's one session.

@@ -92,6 +92,7 @@ from .session_requests import serve_session_requests
 from .voice import (
     build_voice_session,
     event_to_payloads,
+    filter_client_voice_config,
     voice_media_owned_by_platform,
 )
 
@@ -601,8 +602,10 @@ async def deliver_notify(
     return notify_ack(key, event=event)
 
 
-def merge_client_config(env_raw: str, hello: dict[str, Any] | None) -> dict[str, Any]:
-    """Env JSON is the base; the data-message hello overlays it."""
+def merge_client_config(env_raw: str, hello: dict[str, Any] | None, *, caller_is_sip: bool = False) -> dict[str, Any]:
+    """The dial can carry forwarded client settings. Filter it separately
+    from the browser hello so only phone signaling can supply direction.
+    """
     config: dict[str, Any] = {}
     try:
         parsed = json.loads(env_raw or "{}")
@@ -610,8 +613,9 @@ def merge_client_config(env_raw: str, hello: dict[str, Any] | None) -> dict[str,
             config = parsed
     except ValueError:
         logger.warning("voice_livekit_bad_client_config")
+    config = filter_client_voice_config(config, phone_call=caller_is_sip)
     if hello:
-        config = {**config, **hello}
+        config = {**config, **filter_client_voice_config(hello)}
     return config
 
 
@@ -1182,7 +1186,7 @@ async def _run_livekit_session(
         if session_aborted.is_set():
             _release_if_never_connected()
             return
-        config = merge_client_config(dial.client_config, hello_holder["hello"])
+        config = merge_client_config(dial.client_config, hello_holder["hello"], caller_is_sip=caller_is_sip)
         if caller_is_sip:
             config = phone_tuned_voice_config(config)
         sip_ctx: dict[str, Any] = {}

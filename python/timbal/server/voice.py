@@ -320,11 +320,26 @@ def merge_voice_config(runnable: Any) -> VoiceConfig:
     return VoiceConfig(**data)
 
 
-# Keys a browser may override via the WS/RTC hello. Everything else —
+def filter_client_voice_config(config: dict[str, Any], *, phone_call: bool = False) -> dict[str, Any]:
+    """Apply deployment policy before any transport reads caller settings.
+
+    Hosted projects have an environment ID, including staging deployments.
+    Self-hosted servers can declare production with TIMBAL_ENVIRONMENT.
+    Phone signaling can select a server-defined opener by call direction.
+    """
+    environment = os.environ.get("TIMBAL_ENVIRONMENT", "").strip().lower()
+    if not os.environ.get("TIMBAL_PROJECT_ENV_ID") and environment not in {"prod", "production"}:
+        return config
+    if phone_call and (direction := client_call_direction(config)):
+        return {"direction": direction}
+    return {}
+
+
+# Keys a local playground may override via the WS/RTC hello. Everything else —
 # ``recording`` above all — is server policy. ``turn_detector`` is negotiated
 # separately in :func:`select_turn_detector_spec` (mode names only, never
 # callables). ``model`` is deliberately client-settable for the playground
-# model picker; trim this set in deployments where the client is untrusted.
+# model picker. Deployed transports filter inputs before this merge.
 CLIENT_SETTABLE_VOICE_FIELDS = frozenset(
     {
         "pipeline",
@@ -2026,7 +2041,7 @@ async def _serve_voice_ws(ws: WebSocket, runnable: Any) -> None:
                             logger.warning("voice_ws_bad_handshake_frame", error=str(e))
                     # Playback acks before any TTS audio carry no information.
                     continue
-                config = data if isinstance(data, dict) else {}
+                config = filter_client_voice_config(data) if isinstance(data, dict) else {}
             elif "bytes" in first and first["bytes"]:
                 await audio_queue.put(first["bytes"])
             break

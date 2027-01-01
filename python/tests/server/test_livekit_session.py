@@ -160,6 +160,37 @@ class TestChunkDataPayloads:
 
 
 class TestMergeClientConfig:
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [("TIMBAL_PROJECT_ENV_ID", "42"), ("TIMBAL_ENVIRONMENT", "prod"), ("TIMBAL_ENVIRONMENT", " Production ")],
+    )
+    def test_deployed_dial_and_hello_cannot_override_the_agent(self, monkeypatch, key, value):
+        monkeypatch.setenv(key, value)
+        dial = {
+            "pipeline": "live",
+            "live_instructions": "dial prompt",
+            "model": "client/model",
+            "direction": "outbound",
+        }
+        hello = {
+            "live_instructions": "caller prompt",
+            "turn_detector": "provider",
+            "greeting": {"text": "hello"},
+            "live_language": "en",
+            "sample_rate": 16000,
+            "tts_extra": {"speed": 0.9},
+        }
+        assert merge_client_config(json.dumps(dial), None) == {}
+        assert merge_client_config("{}", hello) == {}
+        assert merge_client_config(json.dumps(dial), hello) == {}
+
+    def test_deployed_sip_direction_comes_only_from_dial(self, monkeypatch):
+        monkeypatch.setenv("TIMBAL_PROJECT_ENV_ID", "42")
+        dial = '{"direction":"outbound","voice":"custom"}'
+        hello = {"direction": "inbound", "model": "client/model"}
+        assert merge_client_config(dial, hello, caller_is_sip=True) == {"direction": "outbound"}
+        assert merge_client_config("{}", hello, caller_is_sip=True) == {}
+
     def test_hello_overlays_env(self) -> None:
         merged = merge_client_config(
             '{"stt_provider": "elevenlabs", "model": "env/model"}',

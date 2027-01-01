@@ -791,6 +791,14 @@ class TestVoiceWsClientTurnDetector:
         started = self._run_session(monkeypatch, tmp_path, {"turn_detector": "provider"})
         assert started["turn_detector"] == "ProviderTurnDetector"
 
+    def test_deployed_session_uses_server_pipeline_and_detector(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("TIMBAL_PROJECT_ENV_ID", "42")
+        started = self._run_session(
+            monkeypatch, tmp_path, {"turn_detector": "lexical", "pipeline": "live"}, server_td="provider"
+        )
+        assert started["turn_detector"] == "ProviderTurnDetector"
+        assert started.get("pipeline") != "live"
+
     def test_client_mode_overrides_server_default(self, monkeypatch, tmp_path: Path) -> None:
         started = self._run_session(
             monkeypatch, tmp_path, {"turn_detector": "lexical"}, server_td="provider"

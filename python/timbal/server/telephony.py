@@ -610,7 +610,7 @@ async def serve_media_ws(
         await _safe_close(ws, 1011, "telephony requires timbal[voice]")
         return
 
-    from .voice import build_voice_session, merge_client_voice_overrides
+    from .voice import build_voice_session, filter_client_voice_config, merge_client_voice_overrides
 
     # -- Handshake: providers send `connected` then `start`; media only after.
     start_frame: dict | None = None
@@ -653,6 +653,7 @@ async def serve_media_ws(
 
     custom = info.get("custom") or {}
     client_config = {k: v for k, v in custom.items() if k in _CONFIG_PARAM_KEYS and isinstance(v, str) and v}
+    client_config = filter_client_voice_config(client_config, phone_call=True)
     call_context = _call_context_from_start(info, custom)
 
     if defaults is None:

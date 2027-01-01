@@ -189,6 +189,22 @@ class TestVoiceRtcRoundTrip:
         else:
             assert isinstance(session, LiveSession) and not session.drop_silence
 
+    async def test_deployed_offer_ignores_config_before_reading_identity(self, monkeypatch, tmp_path):
+        from unittest.mock import Mock
+
+        _setup_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("TIMBAL_PROJECT_ENV_ID", "42")
+        monkeypatch.setenv("TIMBAL_VOICE_ALLOW_CLIENT_CALL_CONTEXT", "1")
+        build = Mock(side_effect=RuntimeError("stop before opening a peer connection"))
+        monkeypatch.setattr("timbal.server.rtc.build_voice_session", build)
+        config = {"model": "client/model", "call_context": {"rep_id": "client"}, "parent_id": "client"}
+        with TestClient(create_app(), raise_server_exceptions=False) as client:
+            await asyncio.to_thread(client.post, "/voice/rtc", json={"sdp": "v=0", "type": "offer", "config": config})
+        build.assert_called_once()
+        assert build.call_args.args[2] == {}
+        assert build.call_args.kwargs["call_context"] == {}
+        assert build.call_args.kwargs["parent_run_id"] is None
+
     async def test_full_call_over_webrtc(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         _setup_env(monkeypatch, tmp_path, responses=["Hi there!"])
         monkeypatch.setattr(

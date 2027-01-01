@@ -213,6 +213,23 @@ _TTS_CHUNK = b"\x00\x01" * 1600
 
 
 class TestTwilioBridge:
+    def test_deployed_stream_preserves_direction_and_server_defaults(self, monkeypatch, tmp_path):
+        pytest.importorskip("av")
+        from unittest.mock import Mock
+
+        from timbal.server import voice
+
+        app = _setup_app(monkeypatch, tmp_path, _make_stt_class([]), _make_tts_class(_TTS_CHUNK))
+        monkeypatch.setenv("TIMBAL_PROJECT_ENV_ID", "42")
+        merge = Mock(wraps=voice.merge_client_voice_overrides)
+        monkeypatch.setattr(voice, "merge_client_voice_overrides", merge)
+        with TestClient(app) as client, client.websocket_connect("/voice/twilio/stream") as ws:
+            ws.send_json(_twilio_start_frame({"model": "client/model", "direction": "outbound", "greeting": "hello"}))
+            _collect_frames(ws)
+        # Both the bridge's wire rate calculation and the session build must use the same policy.
+        assert len(merge.call_args_list) >= 2
+        assert all(call.args[1] == {"direction": "outbound"} for call in merge.call_args_list)
+
     def test_turn_produces_media_and_marks(self, monkeypatch, tmp_path) -> None:
         pytest.importorskip("av")
         stt_cls = _make_stt_class([TranscriptEvent(type="committed", text="Hello")])
