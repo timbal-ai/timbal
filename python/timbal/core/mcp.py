@@ -1285,12 +1285,16 @@ class MCPServer(_RunScopedToolSet):
         return url, headers, binding
 
     def _new_project_server(self, url: str, headers: dict[str, str]) -> "MCPServer":
+        from ..platform._callback import callback_auth
+
+        auth = callback_auth("api", headers)
         server = MCPServer(
             name=self.name,
             transport="http",
             url=url,
             headers=headers,
-            follow_redirects=self.follow_redirects,
+            auth=auth,
+            follow_redirects=False if auth else self.follow_redirects,
             timeout=self.timeout,
             tool_timeouts=self.tool_timeouts,
             connect_timeout=self.connect_timeout,

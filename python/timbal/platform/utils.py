@@ -15,6 +15,7 @@ import structlog
 
 from ..errors import PlatformError
 from ..state import get_or_create_run_context
+from ._callback import callback_auth
 from ._http_session import request_client
 
 if TYPE_CHECKING:
@@ -278,6 +279,8 @@ async def _request(
         # unbounded so long-running responses still work.
         timeout = httpx.Timeout(float(timeout), read=None)
     payload_kwargs = {}
+    if auth := callback_auth(service, headers):
+        payload_kwargs.update(auth=auth, follow_redirects=False)
     # `is not None` so an empty dict still sends a JSON body + Content-Type
     # (parameterless POSTs would otherwise 415 Unsupported Media Type).
     if json is not None:
@@ -578,6 +581,8 @@ async def _stream(
         "Cache-Control": "no-cache",
     }
     payload_kwargs = {}
+    if auth := callback_auth(service, headers):
+        payload_kwargs.update(auth=auth, follow_redirects=False)
     # `is not None` so an empty dict still sends a JSON body + Content-Type
     # (parameterless POSTs would otherwise 415 Unsupported Media Type).
     if json is not None:
