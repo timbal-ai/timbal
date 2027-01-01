@@ -687,6 +687,7 @@
           {
             "group": "Connecting Timbal",
             "pages": [
+              "mcp-integration/automatio",
               "mcp-integration/claude",
               "mcp-integration/cursor",
               "mcp-integration/vscode",
