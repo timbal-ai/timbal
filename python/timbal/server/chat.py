@@ -50,6 +50,7 @@ from ..state.chat_store import (
 )
 from ..state.chat_store import _encode as _encode_json
 from ..utils import json_response_carries
+from .file_inputs import check_attachment_blocks
 
 logger = structlog.get_logger("timbal.server.chat")
 
@@ -973,6 +974,7 @@ async def _body(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="The body must be JSON.") from e
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="The body must be a JSON object.")
+    check_attachment_blocks(body)
     return body
 
 

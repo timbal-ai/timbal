@@ -62,7 +62,7 @@ def content_factory(value: Any, *, from_history: bool = False) -> BaseContent:
         elif content_type == "file":
             if "image_generation_call" in value:
                 return HostedImageContent.model_validate(value)
-            return FileContent(file=File(value.get("file"), _from_history=from_history), name=value.get("name"))
+            return FileContent(file=File.validate(value.get("file"), from_history=from_history), name=value.get("name"))
         elif content_type == "tool_use":
             return ToolUseContent(
                 id=value.get("id"), 

@@ -1308,3 +1308,12 @@ def test_a_startup_that_fails_after_its_tasks_started_still_cleans_up(tmp_path, 
         with TestClient(create_app()):
             pass
     assert closed == [True]
+
+
+def test_resume_refuses_local_attachments_before_queuing(client):
+    session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+    response = client.post(
+        f"/chat/sessions/{session_id}/resume", json={"resume": {"answer": {"type": "file", "file": "report.txt"}}}
+    )
+    assert response.status_code == 422
+    assert "report.txt" not in response.text

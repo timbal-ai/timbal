@@ -28,6 +28,7 @@ from ..logs import setup_logging
 from ..state import RunContext, set_run_context
 from ..state.tracing.providers import TRACING_UNSET
 from ..utils import ImportSpec, is_port_in_use, json_response_carries
+from .file_inputs import ExternalFileInputs, check_attachment_blocks, external_file_inputs
 from .jobs import DEFAULT_READ_LIMIT, JobStore, RunIdInUse
 from .voice import merge_voice_config
 
@@ -98,7 +99,8 @@ async def lifespan(
     try:
         # Inside the try: whatever fails here, what startup already began (the voice warmup, the LiveKit
         # driver) is stopped below, not left running in a server that never came up.
-        await restore_chat_sessions(app)
+        with external_file_inputs():
+            await restore_chat_sessions(app)
         yield
     finally:
         from .chat import close_chat_sessions
@@ -122,7 +124,7 @@ async def lifespan(
             app.state.single_session_guard.shutdown()
 
 
-CAPABILITIES = ("context.tool_policy", "context.require_new")
+CAPABILITIES = ("context.tool_policy", "context.require_new", "attachments.no_local_paths")
 """Request features this server enforces: ``GET /meta``, and ``X-Timbal-Capabilities`` on ``/healthcheck``."""
 
 EXPOSED_HEADERS = ("X-Timbal-Tool-Policy", "X-Timbal-Version", "X-Timbal-Capabilities")
@@ -210,6 +212,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(lifespan=lambda app: lifespan(app, import_spec))
 
+    app.add_middleware(ExternalFileInputs)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -334,6 +337,7 @@ def create_app() -> FastAPI:
     @app.post("/run")
     async def run(req: Request) -> Response:
         req_data = await req.json()
+        check_attachment_blocks(req_data)
         if not json_response_carries(_context_echoed_by_run(req_data)):
             # The answer is the run's output, which holds the context's ids, tool policy and trigger: one it could
             # not encode would be a 500 once the tools had acted, and a retry would act again. (/stream writes NaN
@@ -379,6 +383,7 @@ def create_app() -> FastAPI:
     @app.post("/stream")
     async def stream(req: Request) -> Response:
         req_data = await req.json()
+        check_attachment_blocks(req_data)
         run_context, require_new = await _request_context(req_data)
         run_id = None
         if run_context is not None:

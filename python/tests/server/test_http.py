@@ -701,7 +701,10 @@ class TestContextToolPolicy:
     def test_meta_lists_the_capabilities(self, app):
         response = TestClient(app).get("/meta")
         assert response.status_code == 200
-        assert response.json() == {"version": __version__, "capabilities": ["context.tool_policy", "context.require_new"]}
+        assert response.json() == {
+            "version": __version__,
+            "capabilities": ["context.tool_policy", "context.require_new", "attachments.no_local_paths"],
+        }
 
     @pytest.mark.parametrize(
         ("context", "header"),

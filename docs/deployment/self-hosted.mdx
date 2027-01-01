@@ -37,7 +37,17 @@ GET  http://localhost:<port>/healthcheck
 GET  http://localhost:<port>/meta
 ```
 
-`GET /meta` returns `{"version", "capabilities"}`. `capabilities` is `["context.tool_policy", "context.require_new"]`. `GET /healthcheck` is still `204`, with the same facts in `X-Timbal-Version` and `X-Timbal-Capabilities` (`context.tool_policy,context.require_new`).
+`GET /meta` returns `{"version", "capabilities"}`. `capabilities` is `["context.tool_policy", "context.require_new", "attachments.no_local_paths"]`. `GET /healthcheck` is still `204`, with the same facts in `X-Timbal-Version` and `X-Timbal-Capabilities` (`context.tool_policy,context.require_new,attachments.no_local_paths`).
+
+### File attachments
+
+When the server advertises `attachments.no_local_paths`, supply an HTTP(S) URL or a data URL for each attachment. For example, an inline text file can be sent as a content block.
+
+```json
+{"type": "file", "name": "notes.txt", "file": "data:text/plain;base64,aGVsbG8="}
+```
+
+Local paths in file blocks return HTTP 422 before a run starts. A local path passed directly to a typed `File` parameter causes a run validation error. Plain text mentions of paths still work.
 
 ### Request context
 

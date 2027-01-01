@@ -27,11 +27,25 @@ A call to a hidden tool gets the usual `tool_not_found` result, and any other va
 
 The policy applies to agents only: it filters what each agent offers its model. Workflow steps are not filtered, so on a workflow app `read_only` covers the agents inside it (agent steps, agents a step starts) but not a plain step that sends an email. Check enforcement on the agent spans' `metadata.tool_policy`; a workflow app's root span is the workflow's.
 
-An SDK without this support ignores `context.tool_policy` instead of refusing it, so check before relying on it: `GET /meta` answers `{"version", "capabilities"}` (`"context.tool_policy"`, `"context.require_new"`), `/healthcheck` sends the same as `X-Timbal-Version` / `X-Timbal-Capabilities`, and a run that applied a policy confirms it on its response (`X-Timbal-Tool-Policy: read_only`, `names`, or `custom` when a resume kept a paused run's policy that is neither).
+An SDK without this support ignores `context.tool_policy` instead of refusing it, so check before relying on it: `GET /meta` answers `{"version", "capabilities"}` (`"context.tool_policy"`, `"context.require_new"`, `"attachments.no_local_paths"`), `/healthcheck` sends the same as `X-Timbal-Version` / `X-Timbal-Capabilities`, and a run that applied a policy confirms it on its response (`X-Timbal-Tool-Policy: read_only`, `names`, or `custom` when a resume kept a paused run's policy that is neither).
 
 Set `context.require_new: true` to refuse (`409`) an `id` this server still knows, a finished run's included (within the retention window; a restart forgets, and so does another worker: each process has its own job store, see [Limits](#limits), so with several workers or replicas a retry can start a second run). Without it, an id whose run has finished starts a new run under it, as before: for a caller that retries after a lost response, that is a second run whose trace collides with the first.
 
 Reusing the id of a run that has *finished* but is still inside its retention window is allowed, and rebinds the id: anything still polling `/runs/{run_id}/events` for the old run starts receiving the new one's events, with seqs counting from 1 again. Use fresh ids per run unless you mean that.
+
+### File attachments
+
+Send file contents as a data URL or provide an HTTP(S) URL. The built-in server
+advertises `attachments.no_local_paths` in `/meta` and the `X-Timbal-Capabilities`
+header on `/healthcheck`. On `/run`, `/stream` and chat session requests, an
+explicit file block with a local path returns HTTP 422 before the server queues
+work. A path passed directly to a typed `File` parameter fails during input
+validation and appears in the run's usual error response or event.
+
+Text mentions and ordinary string fields are unchanged. Trusted Python code
+can still construct `File(path)` for a server-owned asset. Keep caller input
+out of explicit filesystem operations. Custom servers using the SDK or
+`JobStore` independently must enforce their own attachment policy.
 
 ### A dropped connection does not stop the run
 
